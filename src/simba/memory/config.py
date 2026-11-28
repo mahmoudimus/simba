@@ -97,6 +97,8 @@ class MemoryConfig:
     # similarity is in [supersede_threshold, duplicate_threshold). On by default
     # (experimental); set false to keep every near-duplicate.
     supersede_enabled: bool = True
+    # Nemotron: 0.85 matches ~5.2% of nearest-neighbour pairs vs ~33% under BGE; the
+    # 0.70 quantile match is unvalidated for precision (threshold-calibration report).
     supersede_threshold: float = 0.85
     # Trust gate for supersession: weak/automatic evidence may store as a new
     # memory, but it cannot actively supersede stronger user/agreed knowledge
@@ -213,6 +215,15 @@ class MemoryConfig:
     hierarchical_recall_include_global: bool = True
     # Hybrid recall (L3): a BM25 keyword arm fused with the vector arm via RRF.
     hybrid_enabled: bool = True
+    # Resident exact vector search: keep ids + a float32 matrix in RAM (keyed on
+    # the table version) instead of a LanceDB flat scan per query. Same results;
+    # Default-ON: Pascal bench 2026-11-28 on the 23,064-row live copy, identical
+    # result ids at concurrency 1/4/8; peak RSS flat->cache 1,082->1,345 MB (N=1),
+    # 1,778->1,049 MB (N=4), 2,964->1,370 MB (N=8); 0 reloads with access tracking on.
+    vector_cache_enabled: bool = True
+    # Backstop reload age for writes made by other processes (CLI); in-process
+    # writes invalidate immediately via vector_cache.bump_generation().
+    vector_cache_max_age_seconds: float = 300.0
     # RRF rank constant; lower = sharper top-rank weighting. Swept 2026-06-06:
     # k=20 beat k=60 on LoCoMo recall (r@5 0.573->0.595, multi-hop + single-hop
     # both up) and was neutral on LongMemEval — recall is ranking-limited, not
@@ -665,6 +676,24 @@ def resolve_malloc_stack_logging(root: pathlib.Path | None = None) -> bool:
         return bool(getattr(cfg, "malloc_stack_logging", False))
     except Exception:
         return False
+
+
+def resolve_vector_cache_enabled(root: pathlib.Path | None = None) -> bool:
+    """Resolve ``memory.vector_cache_enabled``; fail-open to False."""
+    try:
+        cfg = simba.config.load("memory", root)
+        return bool(getattr(cfg, "vector_cache_enabled", False))
+    except Exception:
+        return False
+
+
+def resolve_vector_cache_max_age(root: pathlib.Path | None = None) -> float:
+    """Resolve ``memory.vector_cache_max_age_seconds``; fail-open to 300."""
+    try:
+        cfg = simba.config.load("memory", root)
+        return float(getattr(cfg, "vector_cache_max_age_seconds", 300.0))
+    except Exception:
+        return 300.0
 
 
 def resolve_max_content_length(root: pathlib.Path | None = None) -> int:

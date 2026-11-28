@@ -6,6 +6,7 @@ import json
 import unittest.mock
 
 import simba.harness.client
+import simba.hooks.recall_query
 import simba.hooks.user_prompt_submit
 
 
@@ -67,7 +68,8 @@ class TestPiQuotedReplyRecall:
             simba.hooks.user_prompt_submit.run({"prompt": self.prompt})
         finally:
             simba.harness.client.reset_origin_client(token)
-        assert recall.call_args.args == (self.prompt,)
+        # No pi-style splitting; the (default-on) cleaner only normalizes whitespace.
+        assert recall.call_args.args == (simba.hooks.recall_query.clean(self.prompt),)
 
 
 class TestUserPromptSubmitHook:
@@ -242,7 +244,7 @@ class TestUserPromptSubmitHook:
         import simba.hooks.config
 
         cfg = simba.hooks.config.HooksConfig()
-        assert cfg.prompt_min_similarity == 0.45
+        assert cfg.prompt_min_similarity == 0.40
         assert cfg.prompt_min_length == 10
         assert cfg.recall_triage_enabled is False
 

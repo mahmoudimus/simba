@@ -76,10 +76,10 @@ class TestLever:
         cfg = types.SimpleNamespace(recall_query_clean_enabled=True)
         assert rq.recall_query("🦁☑ idle\nreal words", cfg) == "real words"
 
-    def test_default_off(self) -> None:
+    def test_default_on(self) -> None:
         import simba.hooks.config
 
-        assert simba.hooks.config.HooksConfig().recall_query_clean_enabled is False
+        assert simba.hooks.config.HooksConfig().recall_query_clean_enabled is True
 
 
 class TestReasoningVerifyQuery:
