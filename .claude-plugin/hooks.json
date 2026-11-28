@@ -21,6 +21,13 @@
         "timeout": 3000
       }
     ],
+    "PostToolUseFailure": [
+      {
+        "type": "command",
+        "command": "simba hook PostToolUseFailure",
+        "timeout": 3000
+      }
+    ],
     "PostToolBatch": [
       {
         "type": "command",

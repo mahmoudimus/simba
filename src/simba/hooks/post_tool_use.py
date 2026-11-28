@@ -269,8 +269,43 @@ def _store_failure_rule(failure: dict, cwd: str) -> None:
     _save_rule_dedup(error_hash)
 
 
+_EXIT_PREFIX_RE = re.compile(r"\AExit code (\d+)\n?")
+
+
+def failure_to_response(payload: dict) -> dict | None:
+    """Convert a PostToolUseFailure payload to a PostToolUse ``tool_response``.
+
+    Claude Code reports a Bash non-zero exit as PostToolUseFailure with a
+    single ``error`` string (``"Exit code N\\n<output>"``) and no
+    ``tool_response``.  Returns None for interrupts and non-Bash tools.
+    """
+    if payload.get("is_interrupt") or payload.get("tool_name") != "Bash":
+        return None
+    error = payload.get("error")
+    if not isinstance(error, str):
+        return None
+    match = _EXIT_PREFIX_RE.match(error)
+    if match:
+        code, text = int(match.group(1)), error[match.end() :]
+    else:
+        code, text = 1, error
+    return {"stdout": "", "stderr": text.strip(), "exit_code": code}
+
+
+def main_failure(hook_input: dict) -> str:
+    """PostToolUseFailure entry: same learning path as PostToolUse."""
+    response = failure_to_response(hook_input)
+    if response is None:
+        return simba.hooks._io.empty("PostToolUseFailure")
+    return _run({**hook_input, "tool_response": response}, "PostToolUseFailure")
+
+
 def main(hook_input: dict) -> str:
     """Track tool usage and learn from failures."""
+    return _run(hook_input, "PostToolUse")
+
+
+def _run(hook_input: dict, event: str) -> str:
     tool_name = hook_input.get("tool_name", "")
     tool_input = hook_input.get("tool_input", {})
     tool_response = hook_input.get("tool_response", {})
@@ -278,7 +313,7 @@ def main(hook_input: dict) -> str:
     cwd = pathlib.Path(cwd_str) if cwd_str else pathlib.Path.cwd()
 
     if not tool_name:
-        return simba.hooks._io.empty("PostToolUse")
+        return simba.hooks._io.empty(event)
 
     # --- Activity tracking (existing behavior) ---
     detail = ""
@@ -319,4 +354,4 @@ def main(hook_input: dict) -> str:
             if failure:
                 _store_failure_rule(failure, str(cwd))
 
-    return simba.hooks._io.empty("PostToolUse")
+    return simba.hooks._io.empty(event)

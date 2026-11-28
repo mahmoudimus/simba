@@ -11,7 +11,16 @@ import typing
 
 import pytest
 
+import simba.memory.config
 import simba.memory.vector_db as vdb
+
+
+@pytest.fixture(autouse=True)
+def _flat_scan(monkeypatch: pytest.MonkeyPatch) -> None:
+    """These fakes model the flat LanceDB scan; the cache is default-on."""
+    monkeypatch.setattr(
+        simba.memory.config, "resolve_vector_cache_enabled", lambda root=None: False
+    )
 
 
 class _FakeQuery:

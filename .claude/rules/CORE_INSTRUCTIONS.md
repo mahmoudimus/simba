@@ -16,7 +16,7 @@ re-injects them after context compaction.
 - **Append-only storage**: Never overwrite memory files — LanceDB for vectors, JSONL for transcripts/reflections
 - **Hook I/O protocol**: Read JSON from stdin, write `{ hookSpecificOutput: { hookEventName, additionalContext } }` to stdout
 - **Hooks are plugin-level**: Registered via `.claude-plugin/hooks.json`, invoked as `uv run python -m simba.hooks.<name>`
-- **No external embedding services**: llama-cpp-python loads nomic-embed-text GGUF in-process. Task prefixes: "search_document" (store), "search_query" (recall)
+- **No external embedding services**: llama-cpp-python loads Nemotron-3-Embed-1B Q8_0 GGUF in-process. Task prefixes: "passage: " (store), "query: " (recall)
 - **Memory content cap = `memory.max_content_length` (default 200)**: Enforced on storage; use the context field for details. Single source of truth — `simba.memory.config.resolve_max_content_length()` drives both enforcement and the "keep content under N chars" guidance in every extraction/digest/episode/reflection prompt. Never hardcode the number.
 - **All config via `simba config`**: Every configurable value must be a field on a `@configurable` dataclass, gettable/settable via `simba config get/set <section>.<key>`. No hidden constants or env-var-only config.
 - **SoTA levers graduate to default-ON**: a DAEMON lever MEASURED (real, attributed, re-runnable A/B) to reach SoTA-or-at-par flips its default to True in the same change (cite the measurement in the config comment; fix default-assertion tests). Default-OFF stays the rule for UNMEASURED / situational / negative levers. Eval/answerer levers (reader/judge) live in bench config, not the daemon.
@@ -49,7 +49,7 @@ uv run ruff check --fix src/      # Auto-fix lint
 - Source layout: `src/simba/` (PEP 621, setuptools build backend)
 - Python >= 3.12, uv for dependency management, ruff for lint/format
 - Memory daemon port: 8741 (configurable via `simba config set memory.port`)
-- Embedding model: nomic-embed-text-v1.5 Q4_K_M (~81MB GGUF, auto-downloaded)
+- Embedding model: Nemotron-3-Embed-1B Q8_0 (2048-d, ~1.1 GB GGUF, auto-downloaded from Hugging Face)
 - DB path: `.simba/memory/memories.lance` (LanceDB)
 - Keyword mirror: `.simba/memory/memory_fts.db` (SQLite FTS5 bm25/trigram, derived)
 - Similarity: 0.35 min for recall, 0.92 for duplicate detection

@@ -26,14 +26,20 @@ class HooksConfig:
 
     # User-prompt-submit recall
     prompt_min_length: int = 10  # skip recall for prompts shorter than this
-    prompt_min_similarity: float = 0.45  # stricter floor than the daemon default
+    # Stricter floor than the daemon default. 0.45 -> 0.40 under Nemotron
+    # (2026-11-28 threshold-calibration report): LoCoMo n=1977 gold-recall
+    # 0.5548 -> 0.5700, LME-S n=59 0.6347 -> 0.6686, injected count unchanged;
+    # directional, no per-case CI.
+    prompt_min_similarity: float = 0.40
     # Strip harness/simba boilerplate (<system-reminder>, the task-notification
     # envelope, the 🦁☑ line, [✓ rules], [simba: …] footers) from the text that
     # prompt recall and Stop reasoning-verify embed as their query
     # (hooks/recall_query.py). Live log 2026-11-28: 385 of 15,070 recall queries
-    # began with 🦁☑, 610 carried a task-notification envelope. Default-OFF:
-    # unmeasured for recall quality.
-    recall_query_clean_enabled: bool = False
+    # began with 🦁☑, 610 carried a task-notification envelope. Default-ON:
+    # blinded A/B 2026-11-28, n=138 real texts, relevant memories in top 5
+    # raw 3.384 -> clean 3.703, +0.319, 95% CI [0.159, 0.471]; task-notification
+    # prompts +0.500 [0.263, 0.750]; replies +0.097 [-0.097, 0.290] (neutral).
+    recall_query_clean_enabled: bool = True
     # Cheap UserPromptSubmit retrieval triage. Default-OFF: every prompt that
     # passes prompt_min_length still retrieves as before. When enabled, only
     # narrow self-contained prompts skip memory/RAG; uncertain still retrieves.

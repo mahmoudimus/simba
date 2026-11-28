@@ -107,7 +107,7 @@ npm run dev                       # Start with --watch for development
 ./uninstall.sh                    # Remove installation
 ```
 
-The embedding model (nomic-embed-text GGUF) is auto-downloaded from Hugging Face on first daemon startup.
+The embedding model (Nemotron-3-Embed-1B Q8_0 GGUF, 2048-d, ~1.1 GB) is auto-downloaded from Hugging Face on first daemon startup.
 
 ### claude-turbo-search
 

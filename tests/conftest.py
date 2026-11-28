@@ -258,3 +258,29 @@ def settings_file(tmp_path: pathlib.Path):
         return path
 
     return _create
+
+
+def pytest_configure(config):
+    config.addinivalue_line(
+        "markers",
+        "real_mcp_register: exercise simba.mcp_install.register for real "
+        "(exempt from the global register stub)",
+    )
+
+
+@pytest.fixture(autouse=True)
+def _stub_mcp_register(request, monkeypatch):
+    """Never let tests shell out to the real ``claude``/``codex`` MCP CLIs."""
+    if request.node.get_closest_marker("real_mcp_register"):
+        yield None
+        return
+    import simba.mcp_install
+
+    calls: list[tuple[str, bool]] = []
+
+    def _recorder(runtime: str, *, remove: bool = False, runner=None) -> str:
+        calls.append((runtime, remove))
+        return "skipped: test"
+
+    monkeypatch.setattr(simba.mcp_install, "register", _recorder)
+    yield calls

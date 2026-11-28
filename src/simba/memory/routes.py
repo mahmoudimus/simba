@@ -846,6 +846,7 @@ async def store_memory(body: StoreRequest, request: fastapi.Request) -> dict:
             }
         ]
     )
+    simba.memory.vector_db.note_vector_write()
 
     if budget_applies:
         store_counts = request.app.state.store_session_counts
@@ -2441,6 +2442,7 @@ async def memory_feedback(
 async def delete_memory(memory_id: str, request: fastapi.Request) -> dict:
     table = request.app.state.table
     await table.delete(f"id = '{memory_id}'")
+    simba.memory.vector_db.note_vector_write()
 
     fts_path = getattr(request.app.state, "fts_path", None)
     if fts_path:
