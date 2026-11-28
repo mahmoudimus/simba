@@ -187,26 +187,77 @@ def _scope_match(
     return pp in set(project_scopes)
 
 
+def _cache_enabled(use_cache: bool | None) -> bool:
+    if use_cache is not None:
+        return use_cache
+    import simba.memory.config
+
+    return simba.memory.config.resolve_vector_cache_enabled()
+
+
+def _sql_quote(value: str) -> str:
+    return "'" + value.replace("'", "''") + "'"
+
+
+async def _cached_candidates(
+    table: typing.Any,
+    embedding: list[float],
+    limit: int,
+    fields: typing.Sequence[str],
+) -> list[dict[str, typing.Any]]:
+    """Top-``limit`` rows via the resident matrix, shaped like LanceDB rows.
+
+    Same pool as the flat search (``_distance`` = 1 - cosine, best first); only
+    the winning rows are read from LanceDB.
+    """
+    import numpy as np
+
+    import simba.memory.vector_cache as vc
+
+    cache = vc.cache_for(table)
+    import simba.memory.config
+
+    await cache.refresh(table, simba.memory.config.resolve_vector_cache_max_age())
+    hits = cache.top_k(np.asarray(embedding, dtype=np.float32), limit)
+    if not hits:
+        return []
+    cols = [f for f in fields if f != "_distance"]
+    where = "id IN (" + ", ".join(_sql_quote(i) for i, _ in hits) + ")"
+    rows = await table.query().where(where).select(cols).to_list()
+    by_id = {r["id"]: r for r in rows}
+    out = []
+    for rid, sim in hits:
+        row = by_id.get(rid)
+        if row is not None:  # deleted between snapshot and fetch
+            out.append({**row, "_distance": 1.0 - sim})
+    return out
+
+
+def note_vector_write() -> None:
+    """Invalidate the resident vector cache after an in-process vector write."""
+    import simba.memory.vector_cache as vc
+
+    vc.bump_generation()
+
+
 async def find_duplicates(
-    table: typing.Any, embedding: list[float], threshold: float
+    table: typing.Any,
+    embedding: list[float],
+    threshold: float,
+    *,
+    use_cache: bool | None = None,
 ) -> dict[str, typing.Any]:
     """Check for duplicate memories based on cosine similarity."""
     try:
         if hasattr(table, "checkout_latest"):
             await table.checkout_latest()
 
-        results = (
-            await table.vector_search(embedding)
-            .column("vector")
-            .distance_type("cosine")
-            # Only `id`/`type`/`_distance` are read below (2026-07-18).
-            # `_distance` is requested EXPLICITLY: Lance's auto-inclusion is
-            # deprecated (WARN observed live 2026-07-20) and a future release
-            # will drop it, silently breaking the similarity threshold.
-            .select(["_distance", "id", "type"])
-            .limit(5)
-            .to_list()
-        )
+        if _cache_enabled(use_cache):
+            results = await _cached_candidates(
+                table, embedding, 5, ("_distance", "id", "type")
+            )
+        else:
+            results = await _flat_dup(table, embedding)
         for result in results:
             if result.get("type") == "SYSTEM":
                 continue
@@ -223,12 +274,29 @@ async def find_duplicates(
     return {"is_duplicate": False}
 
 
+async def _flat_dup(table: typing.Any, embedding: list[float]) -> list[dict]:
+    return (
+        await table.vector_search(embedding)
+        .column("vector")
+        .distance_type("cosine")
+        # Only `id`/`type`/`_distance` are read by the caller (2026-07-18).
+        # `_distance` is requested EXPLICITLY: Lance's auto-inclusion is
+        # deprecated (WARN observed live 2026-07-20) and a future release
+        # will drop it, silently breaking the similarity threshold.
+        .select(["_distance", "id", "type"])
+        .limit(5)
+        .to_list()
+    )
+
+
 async def search_memories(
     table: typing.Any,
     embedding: list[float],
     min_similarity: float,
     max_results: int,
     filters: dict[str, typing.Any] | None = None,
+    *,
+    use_cache: bool | None = None,
 ) -> list[dict[str, typing.Any]]:
     """Search memories by vector similarity.
 
@@ -257,17 +325,22 @@ async def search_memories(
         # message instead of a silent empty recall.
         check_embedding_dim(len(embedding), await _resolve_table_dim(table))
 
-        results = (
-            await table.vector_search(embedding)
-            .column("vector")
-            .distance_type("cosine")
-            # Metadata/text fields the RRF/rerank/format pipeline reads
-            # (see `_SEARCH_RESULT_FIELDS`) -- never the stored `vector`
-            # itself (2026-07-18).
-            .select(list(_SEARCH_RESULT_FIELDS))
-            .limit(max_results * 3)
-            .to_list()
-        )
+        if _cache_enabled(use_cache):
+            results = await _cached_candidates(
+                table, embedding, max_results * 3, _SEARCH_RESULT_FIELDS
+            )
+        else:
+            results = (
+                await table.vector_search(embedding)
+                .column("vector")
+                .distance_type("cosine")
+                # Metadata/text fields the RRF/rerank/format pipeline reads
+                # (see `_SEARCH_RESULT_FIELDS`) -- never the stored `vector`
+                # itself (2026-07-18).
+                .select(list(_SEARCH_RESULT_FIELDS))
+                .limit(max_results * 3)
+                .to_list()
+            )
 
         # Hierarchical scoping is active only when the lever is on AND the client
         # supplied a scope chain; otherwise fall through to the strict legacy path
@@ -485,6 +558,7 @@ async def reembed_table(
         len(pending),
         backup_name,
     )
+    note_vector_write()
     return ReembedResult(new_table, len(ids), backup_name)
 
 
