@@ -74,6 +74,8 @@ _HOOK_EVENTS = {
     "UserPromptSubmit": "simba.hooks.user_prompt_submit",
     "PreToolUse": "simba.hooks.pre_tool_use",
     "PostToolUse": "simba.hooks.post_tool_use",
+    # Claude Code fires this (not PostToolUse) for a Bash non-zero exit.
+    "PostToolUseFailure": "simba.hooks.post_tool_use",
     "PreCompact": "simba.hooks.pre_compact",
     "Stop": "simba.hooks.stop",
     # SubagentStop: verify-before-report doctrine check (spec 27). Observe-only /
@@ -90,6 +92,7 @@ _HOOK_TIMEOUTS = {
     "UserPromptSubmit": 5000,
     "PreToolUse": 5000,
     "PostToolUse": 5000,
+    "PostToolUseFailure": 5000,
     "PreCompact": 5000,
     "Stop": 5000,
     "SubagentStop": 5000,
@@ -103,6 +106,7 @@ _CLAUDE_HOOK_EVENTS = (
     "UserPromptSubmit",
     "PreToolUse",
     "PostToolUse",
+    "PostToolUseFailure",
     "PreCompact",
     "Stop",
     "SubagentStop",
@@ -693,6 +697,17 @@ def _remove_codex_skills(skills_dir: pathlib.Path) -> int:
     return removed
 
 
+def _register_simba_rlm(runtime: str, *, remove: bool = False) -> None:
+    """Register or remove the simba-rlm MCP server; never fails the install."""
+    import simba.mcp_install
+
+    try:
+        status = simba.mcp_install.register(runtime, remove=remove)
+    except Exception as exc:
+        status = f"failed: {exc}"
+    print(f"simba-rlm MCP ({runtime}): {status}")
+
+
 def _cmd_install(args: list[str]) -> int:
     """Register or remove simba hooks.
 
@@ -740,6 +755,7 @@ def _cmd_install(args: list[str]) -> int:
             print(f"  {removed} skill(s) removed")
         if not is_global and _write_codex_project_hooks(project_dir, remove=True):
             print(f"  Codex hooks removed from {project_dir / '.codex' / 'hooks.json'}")
+        _register_simba_rlm("claude", remove=True)
         return 0
 
     settings["hooks"] = _build_hooks_config()
@@ -767,6 +783,7 @@ def _cmd_install(args: list[str]) -> int:
             local_cfg = project_dir / ".codex" / "config.toml"
             print(f"  [features] codex_hooks -> hooks migrated in {local_cfg}")
 
+    _register_simba_rlm("claude")
     return 0
 
 
@@ -784,6 +801,7 @@ def _cmd_codex_install(args: list[str]) -> int:
         flag_status = _ensure_codex_feature_flag(remove=True)
         if flag_status == "removed":
             print(f"  [features] hooks removed from {config_path}")
+        _register_simba_rlm("codex", remove=True)
         return 0
 
     skills_dir.mkdir(parents=True, exist_ok=True)
@@ -798,6 +816,7 @@ def _cmd_codex_install(args: list[str]) -> int:
         print(f"  [features] codex_hooks -> hooks migrated in {config_path}")
     elif flag_status == "already-set":
         print(f"  [features] hooks = true already set in {config_path}")
+    _register_simba_rlm("codex")
     return 0
 
 
@@ -1805,7 +1824,10 @@ def _cmd_hook(args: list[str]) -> int:
 
     module = importlib.import_module(module_name)
 
-    print(module.main(payload))
+    handler = module.main
+    if event == "PostToolUseFailure":
+        handler = module.main_failure
+    print(handler(payload))
     return 0
 
 
