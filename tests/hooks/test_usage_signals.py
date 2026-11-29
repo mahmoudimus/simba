@@ -771,3 +771,60 @@ def test_pre_tool_use_gate_fire_off_by_default(tmp_path, monkeypatch) -> None:
             "session_id": "sess-d",
         }
     )
+
+
+# -- backfill_response merges last_assistant_message (2026-11-28) -------------
+
+
+def test_backfill_appends_missing_last_assistant_message(tmp_path) -> None:
+    import simba.hooks.config
+    import simba.hooks.usage_signals as us
+
+    path = tmp_path / "t.jsonl"
+    path.write_text(
+        json.dumps(
+            {
+                "message": {
+                    "role": "assistant",
+                    "content": [{"type": "text", "text": "interim"}],
+                }
+            }
+        )
+    )
+    cfg = simba.hooks.config.HooksConfig()
+    got = us.backfill_response(
+        {"transcript_path": str(path), "last_assistant_message": "final [✓ rules]"}, cfg
+    )
+    assert got == "interim\nfinal [✓ rules]"
+
+
+def test_backfill_does_not_duplicate_a_flushed_last_message(tmp_path) -> None:
+    import simba.hooks.config
+    import simba.hooks.usage_signals as us
+
+    path = tmp_path / "t.jsonl"
+    path.write_text(
+        json.dumps(
+            {
+                "message": {
+                    "role": "assistant",
+                    "content": [{"type": "text", "text": "final [✓ rules]"}],
+                }
+            }
+        )
+    )
+    cfg = simba.hooks.config.HooksConfig()
+    hook_input = {
+        "transcript_path": str(path),
+        "last_assistant_message": "final [✓ rules]",
+    }
+    assert us.backfill_response(hook_input, cfg) == "final [✓ rules]"
+
+
+def test_backfill_uses_last_message_without_a_transcript() -> None:
+    import simba.hooks.config
+    import simba.hooks.usage_signals as us
+
+    cfg = simba.hooks.config.HooksConfig()
+    assert us.backfill_response({"last_assistant_message": "only"}, cfg) == "only"
+    assert us.backfill_response({"last_assistant_message": None}, cfg) == ""

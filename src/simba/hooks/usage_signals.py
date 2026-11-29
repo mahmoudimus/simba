@@ -304,15 +304,32 @@ def backfill_response(hook_input: dict, cfg, min_offset: int = 0) -> str:
     transcript_path = hook_input.get("transcript_path") or hook_input.get(
         "transcriptPath", ""
     )
-    if not transcript_path:
-        return ""
-    try:
-        cap_bytes = int(getattr(cfg, "stop_tail_mb", 16.0) * 1_000_000)
-        return extract_turn_assistant_text(
-            transcript_path, cap_bytes=cap_bytes, min_offset=min_offset
-        )
-    except Exception:
-        return ""
+    text = ""
+    if transcript_path:
+        try:
+            cap_bytes = int(getattr(cfg, "stop_tail_mb", 16.0) * 1_000_000)
+            text = extract_turn_assistant_text(
+                transcript_path, cap_bytes=cap_bytes, min_offset=min_offset
+            )
+        except Exception:
+            text = ""
+    return _with_last_message(text, hook_input)
+
+
+def _with_last_message(text: str, hook_input: dict) -> str:
+    """Append the payload's ``last_assistant_message`` when *text* lacks it.
+
+    Claude Code's Stop/SubagentStop payload carries the final message as
+    ``last_assistant_message`` (verified with a headless run, 2026-11-28). The
+    transcript read alone can miss it: the turn's closing message, which holds
+    ``[✓ rules]``, may not be in the file yet when the hook runs, so the check
+    saw only the turn's interim lines and false-fired. Appending keeps the
+    whole-turn read (the markers sit at opposite ends of a response).
+    """
+    last = hook_input.get("last_assistant_message")
+    if not isinstance(last, str) or not last.strip() or last.strip() in text:
+        return text
+    return f"{text}\n{last}" if text else last
 
 
 def process_turn_outcome(session_id: str, response: str, cfg) -> None:
