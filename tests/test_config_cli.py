@@ -19,22 +19,24 @@ class TestCmdList:
 
     def test_all_sections_registered(self) -> None:
         # Every @configurable section must be reachable via `simba config`
-        # (CORE rule). Regression guard: llm/episodes/eval were added later.
+        # (CORE rule). Scans the source so a new section can't be missed
+        # (transcripts and corpus_doctor were, until 2026-11-28).
+        import pathlib
+        import re
+
         simba.config_cli._ensure_registry()
-        sections = simba.config.list_sections()
-        expected = (
-            "memory",
-            "kg",
-            "sync",
-            "rlm",
-            "hooks",
-            "search",
-            "episodes",
-            "eval",
-            "llm",
-        )
-        for name in expected:
-            assert name in sections, f"{name!r} not registered for `simba config`"
+        sections = set(simba.config.list_sections())
+        src = pathlib.Path(simba.config.__file__).parent
+        pat = re.compile(r'@(?:simba\.config\.)?configurable\("([a-z_]+)"')
+        declared = {
+            m.group(1)
+            for path in src.rglob("*.py")
+            if "_vendor" not in path.parts
+            for m in pat.finditer(path.read_text(encoding="utf-8"))
+        }
+        assert "transcripts" in declared and "memory" in declared
+        missing = sorted(declared - sections)
+        assert not missing, f"not registered for `simba config`: {missing}"
 
 
 class TestCmdGet:
