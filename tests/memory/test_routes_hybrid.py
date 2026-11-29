@@ -402,6 +402,7 @@ class TestSupersede:
         app.state.config.duplicate_threshold = 1.5
         app.state.config.supersede_threshold = 0.5
         app.state.config.supersede_enabled = True
+        app.state.config.supersede_exclude_enabled = True
 
         first = await _store(ac, "ruff is the linter", mtype="PATTERN")
         second_resp = await ac.post(
@@ -419,6 +420,40 @@ class TestSupersede:
         assert first["id"] not in ids
 
     @pytest.mark.asyncio
+    async def test_superseded_recall_hit_is_demoted_by_default(
+        self, hybrid_client
+    ) -> None:
+        # supersede_exclude_enabled defaults off (measured: 0.625 of active
+        # supersessions hid a memory that should stay recallable).
+        ac, _, app = hybrid_client
+        app.state.config.duplicate_threshold = 1.5
+        app.state.config.supersede_threshold = 0.5
+        app.state.config.supersede_enabled = True
+        assert app.state.config.supersede_exclude_enabled is False
+
+        first = await _store(ac, "ruff is the linter", mtype="PATTERN")
+        second = (
+            await ac.post(
+                "/store",
+                json={
+                    "type": "PATTERN",
+                    "content": "ruff lints",
+                    "projectPath": "/proj-1",
+                },
+            )
+        ).json()
+        assert second["supersededId"] == first["id"]
+        recall = await ac.post(
+            "/recall",
+            json={"query": "ruff", "projectPath": "/proj-1", "maxResults": 5},
+        )
+        memories = recall.json()["memories"]
+        ids = [m["id"] for m in memories]
+        assert ids.index(second["id"]) < ids.index(first["id"])
+        old = next(m for m in memories if m["id"] == first["id"])
+        assert old["supersededBy"] == second["id"]
+
+    @pytest.mark.asyncio
     async def test_deleted_successor_does_not_hide_its_predecessor(
         self, hybrid_client
     ) -> None:
@@ -428,6 +463,7 @@ class TestSupersede:
         app.state.config.duplicate_threshold = 1.5
         app.state.config.supersede_threshold = 0.5
         app.state.config.supersede_enabled = True
+        app.state.config.supersede_exclude_enabled = True
 
         first = await _store(ac, "ruff is the linter", mtype="PATTERN")
         second = (

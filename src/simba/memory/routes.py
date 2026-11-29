@@ -524,14 +524,20 @@ async def _mark_superseded(
     cwd: pathlib.Path,
     *,
     exclude_superseded: bool = False,
+    exclude_confirmed: bool | None = None,
     live_ids: typing.Callable[[set[str]], typing.Awaitable[set[str]]] | None = None,
 ) -> list[dict[str, typing.Any]]:
     """Annotate superseded recall hits using the append-only audit.
 
     A memory with an *active* (confirmed or trust-gate-passed) supersession is
-    dropped when ``exclude_superseded`` (``memory.supersede_enabled``), else it
-    is only demoted below live hits. A *pending* supersession (trust gate,
+    dropped when ``exclude_superseded`` (``memory.supersede_enabled`` and
+    ``memory.supersede_exclude_enabled``), else it is only demoted below live
+    hits. A *pending* supersession (trust gate,
     awaiting confirmation) is annotated but stays in place and visible.
+
+    ``exclude_confirmed`` (default: ``exclude_superseded``) drops a memory whose
+    supersession was confirmed by a person (``simba memory supersession
+    confirm``) even when automatic ones are only demoted.
 
     ``live_ids`` (the recall route passes a table lookup) guards against a
     replacement that no longer exists: the active chain is followed to its end
@@ -542,6 +548,8 @@ async def _mark_superseded(
         return memories
     import simba.db
 
+    if exclude_confirmed is None:
+        exclude_confirmed = exclude_superseded
     ids = [str(m.get("id", "")) for m in memories if m.get("id")]
 
     def _sync() -> tuple[dict[str, str], dict[str, tuple[str, int]], dict[str, str]]:
@@ -549,6 +557,11 @@ async def _mark_superseded(
             active_rows = simba.memory.supersession.latest_successors(ids)
             pending_rows = simba.memory.supersession.latest_pending(ids)
             successors = {old_id: row.new_id for old_id, row in active_rows.items()}
+            confirmed = {
+                old_id
+                for old_id, row in active_rows.items()
+                if int(getattr(row, "pending_event_id", 0) or 0) > 0
+            }
             # Follow each active chain to its end (bounded, cycle-safe).
             ends = dict(successors)
             frontier = set(ends.values())
@@ -572,10 +585,11 @@ async def _mark_superseded(
                     for old_id, row in pending_rows.items()
                 },
                 ends,
+                confirmed,
             )
 
     try:
-        successors, pending, ends = await asyncio.to_thread(_sync)
+        successors, pending, ends, confirmed = await asyncio.to_thread(_sync)
     except Exception:
         logger.debug("[recall] supersession lookup failed", exc_info=True)
         return memories
@@ -595,7 +609,8 @@ async def _mark_superseded(
         if mid in successors:
             mem = dict(mem)
             mem["supersededBy"] = successors[mid]
-            if not exclude_superseded:
+            drop = exclude_confirmed if mid in confirmed else exclude_superseded
+            if not drop:
                 out.append((True, idx, mem))
         elif mid in pending:
             mem = dict(mem)
@@ -1227,7 +1242,9 @@ async def _recall_memories_impl(body: RecallRequest, request: fastapi.Request) -
     memories = await _mark_superseded(
         memories,
         recall_cwd,
-        exclude_superseded=bool(getattr(config, "supersede_enabled", False)),
+        exclude_superseded=bool(getattr(config, "supersede_enabled", False))
+        and bool(getattr(config, "supersede_exclude_enabled", False)),
+        exclude_confirmed=bool(getattr(config, "supersede_enabled", False)),
         live_ids=functools.partial(simba.memory.vector_db.existing_ids, table),
     )
 

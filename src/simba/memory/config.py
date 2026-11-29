@@ -100,6 +100,14 @@ class MemoryConfig:
     # Nemotron: 0.85 matches ~5.2% of nearest-neighbour pairs vs ~33% under BGE; the
     # 0.70 quantile match is unvalidated for precision (threshold-calibration report).
     supersede_threshold: float = 0.85
+    # Drop superseded memories from recall (True) or keep them, demoted below
+    # their replacement and annotated supersededBy (False). Default False,
+    # measured 2026-11-28 (scripts/judge_supersessions.py, Sonnet judge, 120
+    # live active pairs stratified over similarity 0.85-0.93): only 45/120
+    # (0.375) were real replacements; 58 complementary, 16 earlier-better,
+    # 1 unrelated, so 0.625 [Wilson 0.536, 0.707] of hidden memories should
+    # have stayed recallable. No bin in the band reached 0.85 precision.
+    supersede_exclude_enabled: bool = False
     # Trust gate for supersession: weak/automatic evidence may store as a new
     # memory, but it cannot actively supersede stronger user/agreed knowledge
     # without explicit confirmation.
@@ -568,6 +576,8 @@ class MemoryConfig:
     # dormant (reversible). Younger pendings stay for explicit review
     # (`simba memory supersession`). Mutates state → runs only when the pass
     # applies; shadow reports the would-confirm count. DEFAULT-OFF.
+    # Measured 2026-11-28: newest-wins is right for only 35/120 (0.292,
+    # Wilson [0.218, 0.378]) judged pending pairs; keep OFF.
     supersession_adjudication_enabled: bool = False
     supersession_adjudication_max_age_days: float = 30.0
     # Promotion candidates (spec 33 Phase 5): a memory whose ledger shows real
