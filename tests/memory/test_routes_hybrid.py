@@ -402,6 +402,7 @@ class TestSupersede:
         app.state.config.duplicate_threshold = 1.5
         app.state.config.supersede_threshold = 0.5
         app.state.config.supersede_enabled = True
+        app.state.config.supersede_exclude_enabled = True
 
         first = await _store(ac, "ruff is the linter", mtype="PATTERN")
         second_resp = await ac.post(
@@ -417,6 +418,77 @@ class TestSupersede:
         ids = [m["id"] for m in recall.json()["memories"]]
         assert second["id"] in ids
         assert first["id"] not in ids
+
+    @pytest.mark.asyncio
+    async def test_superseded_recall_hit_is_demoted_by_default(
+        self, hybrid_client
+    ) -> None:
+        # supersede_exclude_enabled defaults off (measured: 0.625 of active
+        # supersessions hid a memory that should stay recallable).
+        ac, _, app = hybrid_client
+        app.state.config.duplicate_threshold = 1.5
+        app.state.config.supersede_threshold = 0.5
+        app.state.config.supersede_enabled = True
+        assert app.state.config.supersede_exclude_enabled is False
+
+        first = await _store(ac, "ruff is the linter", mtype="PATTERN")
+        second = (
+            await ac.post(
+                "/store",
+                json={
+                    "type": "PATTERN",
+                    "content": "ruff lints",
+                    "projectPath": "/proj-1",
+                },
+            )
+        ).json()
+        assert second["supersededId"] == first["id"]
+        recall = await ac.post(
+            "/recall",
+            json={"query": "ruff", "projectPath": "/proj-1", "maxResults": 5},
+        )
+        memories = recall.json()["memories"]
+        ids = [m["id"] for m in memories]
+        assert ids.index(second["id"]) < ids.index(first["id"])
+        old = next(m for m in memories if m["id"] == first["id"])
+        assert old["supersededBy"] == second["id"]
+
+    @pytest.mark.asyncio
+    async def test_deleted_successor_does_not_hide_its_predecessor(
+        self, hybrid_client
+    ) -> None:
+        # Live audit 2026-11-28: 3 memories were unrecallable because the
+        # memory that superseded them had since been deleted.
+        ac, _, app = hybrid_client
+        app.state.config.duplicate_threshold = 1.5
+        app.state.config.supersede_threshold = 0.5
+        app.state.config.supersede_enabled = True
+        app.state.config.supersede_exclude_enabled = True
+
+        first = await _store(ac, "ruff is the linter", mtype="PATTERN")
+        second = (
+            await ac.post(
+                "/store",
+                json={
+                    "type": "PATTERN",
+                    "content": "ruff lints",
+                    "projectPath": "/proj-1",
+                },
+            )
+        ).json()
+        assert second["supersededId"] == first["id"]
+        deleted = await ac.delete(f"/memory/{second['id']}")
+        assert deleted.status_code == 200
+
+        recall = await ac.post(
+            "/recall",
+            json={"query": "ruff", "projectPath": "/proj-1", "maxResults": 5},
+        )
+        memories = recall.json()["memories"]
+        ids = [m["id"] for m in memories]
+        assert first["id"] in ids
+        old = next(m for m in memories if m["id"] == first["id"])
+        assert "supersededBy" not in old
 
     @pytest.mark.asyncio
     async def test_superseded_recall_hit_demoted_when_lever_off(
@@ -695,3 +767,62 @@ class TestCompact:
         assert resp.json()["status"] == "compacted"
         assert seen["cleanup_older_than"] == datetime.timedelta(hours=1)
         assert seen["delete_unverified"] is True
+
+
+# -- _mark_superseded chain liveness (2026-11-28) -----------------------------
+
+
+@pytest.mark.asyncio
+async def test_mark_superseded_follows_chain_to_live_end(tmp_path, monkeypatch) -> None:
+    """A -> B -> C with B deleted and C live: A stays hidden (its chain is live).
+    D -> E with E deleted: D is shown again."""
+    import simba.memory.routes as routes
+    import simba.memory.supersession as sup
+
+    class Row:
+        def __init__(self, new_id: str) -> None:
+            self.new_id = new_id
+
+    edges = {"A": "B", "B": "C", "D": "E"}
+    monkeypatch.setattr(
+        sup,
+        "latest_successors",
+        lambda ids: {i: Row(edges[i]) for i in ids if i in edges},
+    )
+    monkeypatch.setattr(sup, "latest_pending", lambda ids: {})
+
+    async def live(ids: set[str]) -> set[str]:
+        assert ids == {"C", "E"}
+        return {"C"}
+
+    mems = [{"id": "A"}, {"id": "D"}, {"id": "X"}]
+    out = await routes._mark_superseded(
+        mems, tmp_path, exclude_superseded=True, live_ids=live
+    )
+    assert [m["id"] for m in out] == ["D", "X"]
+
+
+@pytest.mark.asyncio
+async def test_mark_superseded_cycle_terminates(tmp_path, monkeypatch) -> None:
+    import simba.memory.routes as routes
+    import simba.memory.supersession as sup
+
+    class Row:
+        def __init__(self, new_id: str) -> None:
+            self.new_id = new_id
+
+    edges = {"A": "B", "B": "A"}
+    monkeypatch.setattr(
+        sup,
+        "latest_successors",
+        lambda ids: {i: Row(edges[i]) for i in ids if i in edges},
+    )
+    monkeypatch.setattr(sup, "latest_pending", lambda ids: {})
+
+    async def live(ids: set[str]) -> set[str]:
+        return set(ids)
+
+    out = await routes._mark_superseded(
+        [{"id": "A"}], tmp_path, exclude_superseded=True, live_ids=live
+    )
+    assert out == []

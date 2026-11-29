@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import datetime
+import functools
 import json
 import logging
 import os
@@ -515,42 +516,90 @@ async def _stored_memory_trust_score(
     return await asyncio.to_thread(_sync)
 
 
+_SUPERSESSION_CHAIN_MAX = 16
+
+
 async def _mark_superseded(
     memories: list[dict[str, typing.Any]],
     cwd: pathlib.Path,
     *,
     exclude_superseded: bool = False,
+    exclude_confirmed: bool | None = None,
+    live_ids: typing.Callable[[set[str]], typing.Awaitable[set[str]]] | None = None,
 ) -> list[dict[str, typing.Any]]:
     """Annotate superseded recall hits using the append-only audit.
 
     A memory with an *active* (confirmed or trust-gate-passed) supersession is
-    dropped when ``exclude_superseded`` (``memory.supersede_enabled``), else it
-    is only demoted below live hits. A *pending* supersession (trust gate,
+    dropped when ``exclude_superseded`` (``memory.supersede_enabled`` and
+    ``memory.supersede_exclude_enabled``), else it is only demoted below live
+    hits. A *pending* supersession (trust gate,
     awaiting confirmation) is annotated but stays in place and visible.
+
+    ``exclude_confirmed`` (default: ``exclude_superseded``) drops a memory whose
+    supersession was confirmed by a person (``simba memory supersession
+    confirm``) even when automatic ones are only demoted.
+
+    ``live_ids`` (the recall route passes a table lookup) guards against a
+    replacement that no longer exists: the active chain is followed to its end
+    and the old memory is treated as live when that end was deleted, so a
+    deleted successor cannot leave its predecessor unrecallable.
     """
     if not memories:
         return memories
     import simba.db
 
+    if exclude_confirmed is None:
+        exclude_confirmed = exclude_superseded
     ids = [str(m.get("id", "")) for m in memories if m.get("id")]
 
-    def _sync() -> tuple[dict[str, str], dict[str, tuple[str, int]]]:
+    def _sync() -> tuple[dict[str, str], dict[str, tuple[str, int]], dict[str, str]]:
         with simba.db.connect(cwd):
             active_rows = simba.memory.supersession.latest_successors(ids)
             pending_rows = simba.memory.supersession.latest_pending(ids)
+            successors = {old_id: row.new_id for old_id, row in active_rows.items()}
+            confirmed = {
+                old_id
+                for old_id, row in active_rows.items()
+                if int(getattr(row, "pending_event_id", 0) or 0) > 0
+            }
+            # Follow each active chain to its end (bounded, cycle-safe).
+            ends = dict(successors)
+            frontier = set(ends.values())
+            seen = set(ids) | frontier
+            for _ in range(_SUPERSESSION_CHAIN_MAX):
+                if not frontier:
+                    break
+                step = simba.memory.supersession.latest_successors(sorted(frontier))
+                nxt = {old: row.new_id for old, row in step.items()}
+                if not nxt:
+                    break
+                for old_id, end in list(ends.items()):
+                    if end in nxt and nxt[end] not in seen:
+                        ends[old_id] = nxt[end]
+                frontier = {n for n in nxt.values() if n not in seen}
+                seen |= frontier
             return (
-                {old_id: row.new_id for old_id, row in active_rows.items()},
+                successors,
                 {
                     old_id: (row.new_id, int(row.id))
                     for old_id, row in pending_rows.items()
                 },
+                ends,
+                confirmed,
             )
 
     try:
-        successors, pending = await asyncio.to_thread(_sync)
+        successors, pending, ends, confirmed = await asyncio.to_thread(_sync)
     except Exception:
         logger.debug("[recall] supersession lookup failed", exc_info=True)
         return memories
+    if successors and live_ids is not None:
+        try:
+            live = await live_ids(set(ends.values()))
+        except Exception:
+            logger.debug("[recall] successor liveness lookup failed", exc_info=True)
+        else:
+            successors = {o: n for o, n in successors.items() if ends[o] in live}
     if not successors and not pending:
         return memories
 
@@ -560,7 +609,8 @@ async def _mark_superseded(
         if mid in successors:
             mem = dict(mem)
             mem["supersededBy"] = successors[mid]
-            if not exclude_superseded:
+            drop = exclude_confirmed if mid in confirmed else exclude_superseded
+            if not drop:
                 out.append((True, idx, mem))
         elif mid in pending:
             mem = dict(mem)
@@ -1192,7 +1242,10 @@ async def _recall_memories_impl(body: RecallRequest, request: fastapi.Request) -
     memories = await _mark_superseded(
         memories,
         recall_cwd,
-        exclude_superseded=bool(getattr(config, "supersede_enabled", False)),
+        exclude_superseded=bool(getattr(config, "supersede_enabled", False))
+        and bool(getattr(config, "supersede_exclude_enabled", False)),
+        exclude_confirmed=bool(getattr(config, "supersede_enabled", False)),
+        live_ids=functools.partial(simba.memory.vector_db.existing_ids, table),
     )
 
     # Consumption freshness (spec 33): lets rule-TTL refresh and other clients

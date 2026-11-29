@@ -199,6 +199,16 @@ def _sql_quote(value: str) -> str:
     return "'" + value.replace("'", "''") + "'"
 
 
+async def existing_ids(table: typing.Any, ids: typing.Iterable[str]) -> set[str]:
+    """Return the subset of *ids* that are rows of *table* (one id-only query)."""
+    wanted = sorted({str(i) for i in ids if i})
+    if not wanted:
+        return set()
+    where = "id IN (" + ", ".join(_sql_quote(i) for i in wanted) + ")"
+    rows = await table.query().where(where).select(["id"]).to_list()
+    return {str(r["id"]) for r in rows}
+
+
 async def _cached_candidates(
     table: typing.Any,
     embedding: list[float],

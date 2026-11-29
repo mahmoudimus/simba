@@ -64,6 +64,70 @@ class TestKgAdd:
         rows = kg_query(subject="a", project_path="proj-1")
         assert len(rows) == 1
 
+    def test_reasserting_an_open_fact_is_a_noop(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # spector #1220: repeated extraction re-asserted existing facts until one
+        # fact had ~247k copies. Different valid_from (real clock) must not
+        # slip past the guard.
+        times = iter(["2026-01-01T00:00:00Z", "2026-01-01T00:00:05Z"])
+        monkeypatch.setattr("simba.kg.store._now", lambda: next(times))
+        assert kg_add("a", "rel", "b", "p1", project_path="proj-1") == "added"
+        assert kg_add("a", "rel", "b", "p2", project_path="proj-1") == "exists"
+        assert len(kg_query(subject="a", project_path="proj-1")) == 1
+
+    def test_reassert_after_invalidate_opens_a_new_edge(self) -> None:
+        assert kg_add("a", "rel", "b", "p", project_path="proj-1") == "added"
+        kg_invalidate("a", "rel", "b", project_path="proj-1")
+        assert kg_add("a", "rel", "b", "p", project_path="proj-1") in (
+            "added",
+            "exists",
+        )
+        open_rows = kg_query(subject="a", project_path="proj-1")
+        expired = kg_query(subject="a", project_path="proj-1", include_expired=True)
+        assert len(open_rows) <= 1 and len(expired) >= 1
+
+    def test_same_triple_at_another_event_time_is_a_new_fact(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # Distinct belief times: UNIQUE(..., valid_from) is a separate limit.
+        times = iter(f"2026-01-01T00:00:0{i}Z" for i in range(9))
+        monkeypatch.setattr("simba.kg.store._now", lambda: next(times))
+        assert (
+            kg_add(
+                "u",
+                "visited",
+                "paris",
+                "p",
+                project_path="proj-1",
+                occurred_at="2025-05-01",
+            )
+            == "added"
+        )
+        assert (
+            kg_add(
+                "u",
+                "visited",
+                "paris",
+                "p",
+                project_path="proj-1",
+                occurred_at="2026-05-01",
+            )
+            == "added"
+        )
+        assert (
+            kg_add(
+                "u",
+                "visited",
+                "paris",
+                "p",
+                project_path="proj-1",
+                occurred_at="2026-05-01",
+            )
+            == "exists"
+        )
+        assert len(kg_query(subject="u", project_path="proj-1")) == 2
+
 
 class TestKgInvalidate:
     def test_invalidate_closes_edge(self) -> None:
