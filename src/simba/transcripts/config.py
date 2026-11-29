@@ -33,6 +33,9 @@ class TranscriptsConfig:
     # ReasoningBank-style failure-to-strategy (Ouyang et al., ICLR 2026): for a
     # failed attempt whose cause the transcript shows, the extractor also emits
     # one GOTCHA phrased as a transferable rule ("When X, avoid Y; do Z").
-    # Default OFF until a blinded A/B on real transcripts measures it
-    # (scripts/judge_failure_strategy.py).
+    # Default OFF: measured neutral. Blinded A/B, 40 real Claude Code chunks,
+    # Haiku extractor, Sonnet judge (2026-11-28, scripts/judge_failure_strategy.py):
+    # preferred 22 vs 18 (P 0.550, 95% CI [0.400, 0.700], sign-test p 0.636);
+    # unsupported-item rate 0.030 -> 0.031; +1.35 items per chunk with the
+    # same useful share (0.904 vs 0.898), so more memories, not better ones.
     failure_strategy_enabled: bool = False
