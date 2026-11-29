@@ -30,3 +30,9 @@ class TranscriptsConfig:
     node_max_old_space_mb: int = 1024
     # Seconds before one model call is abandoned (the transcript stays pending).
     call_timeout: float = 900.0
+    # ReasoningBank-style failure-to-strategy (Ouyang et al., ICLR 2026): for a
+    # failed attempt whose cause the transcript shows, the extractor also emits
+    # one GOTCHA phrased as a transferable rule ("When X, avoid Y; do Z").
+    # Default OFF until a blinded A/B on real transcripts measures it
+    # (scripts/judge_failure_strategy.py).
+    failure_strategy_enabled: bool = False
