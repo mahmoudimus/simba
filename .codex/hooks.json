@@ -5,7 +5,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "simba hook SessionStart",
+            "command": "simba hook SessionStart --client codex",
             "timeout": 15
           }
         ],
@@ -17,7 +17,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "simba hook UserPromptSubmit",
+            "command": "simba hook UserPromptSubmit --client codex",
             "timeout": 5
           }
         ]
@@ -28,7 +28,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "simba hook PreToolUse",
+            "command": "simba hook PreToolUse --client codex",
             "timeout": 5
           }
         ],
@@ -40,7 +40,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "simba hook PostToolUse",
+            "command": "simba hook PostToolUse --client codex",
             "timeout": 5
           }
         ],
@@ -52,7 +52,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "simba hook PreCompact",
+            "command": "simba hook PreCompact --client codex",
             "timeout": 5
           }
         ],
@@ -64,7 +64,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "simba hook Stop",
+            "command": "simba hook Stop --client codex",
             "timeout": 5
           }
         ]
@@ -75,7 +75,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "simba hook SubagentStop",
+            "command": "simba hook SubagentStop --client codex",
             "timeout": 5
           }
         ]
@@ -86,7 +86,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "simba hook PermissionRequest",
+            "command": "simba hook PermissionRequest --client codex",
             "timeout": 3
           }
         ],

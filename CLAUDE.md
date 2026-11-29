@@ -10,68 +10,103 @@ When dispatching subagents, inject the contents of that file into the prompt.
 
 ## Repository Overview
 
-This is a monorepo ("simba") containing 4 independent Claude Code plugin/tooling projects. Each project has its own git history, package.json, and distribution channel. They all extend Claude Code's capabilities through the hooks system.
+This is a single pure-Python package — `simba-ai`, distributed on PyPI, source under `src/simba/`.
+It extends coding agents (Claude Code, Codex, pi) with persistent memory, error capture, rule
+reinforcement, and search, all injected through those agents' hook systems.
 
-| Project | Purpose | Language | Deps |
-|---------|---------|----------|------|
-| `claude-tailor` | Error memory + persistent patterns via JSONL reflections | JS (ESM) | Zero |
-| `claude-memory` | Semantic memory daemon with vector DB (LanceDB + llama-cpp-python) | JS (CJS) | express, @lancedb/lancedb, uuid |
-| `claude-turbo-search` | Fast file search + semantic indexing via ripgrep/fzf/QMD | Bash + JS | System tools (ripgrep, fzf, jq, bun, qmd) |
-| `claude-md-memory-guardian` | CLAUDE.md rule reinforcement via `<!-- CORE -->` tag extraction | Bash | None |
+It began as a monorepo of four JS/Bash tools (`claude-tailor`, `claude-memory`,
+`claude-turbo-search`, `claude-md-memory-guardian`). All four were consolidated into Python and
+their directories removed — the names survive only as subpackage names (`simba.tailor`,
+`simba.memory`, `simba.search`, `simba.guardian`). There is no Node.js in this repo.
 
 ## Architecture
 
-All projects use **Claude Code hooks** to inject behavior at specific lifecycle points:
+Hooks inject behavior at agent lifecycle points. Handler modules live in `src/simba/hooks/`;
+registration is plugin-level via `.claude-plugin/hooks.json`, dispatched as `simba hook <Event>`.
 
 ```
-SessionStart       → Auto-start daemons, inject patterns/rules, show memory count
-UserPromptSubmit   → Recall memories, suggest files, reinforce core rules
-PreToolUse         → Inject context from vector DB based on Claude's thinking
-PreCompact         → Export transcripts for learning extraction
-StopHook           → Monitor for [✓ rules] signal (memory-guardian)
+SessionStart       → daemon health/auto-start, tailor context line, memory count, lifecycle inbox
+UserPromptSubmit   → memory recall, guardian CORE re-injection, engagement marker
+PreToolUse         → context injection from vector DB, redirects, doctrine preflight
+PostToolUse        → usage signals, activity tracking
+PostToolBatch      → batched post-tool lane (default-OFF; see docs/plans)
+PreCompact         → export transcripts for learning extraction, compact relay
+Stop               → guardian [✓ rules] signal check + tailor error capture + reasoning verify
+SubagentStop       → doctrine verify (Tier 2) only
 ```
 
-Hook output follows the Claude Code hook protocol: read JSON from stdin, write `hookSpecificOutput` JSON to stdout with `additionalContext` for context injection.
+Hook I/O: read JSON from stdin, write `{ hookSpecificOutput: { hookEventName, additionalContext } }`
+to stdout. Silent failure — hooks exit 0 when conditions aren't met.
 
-The `simba` Python package supports three coding-agent runtimes: **Claude Code** (native hooks), **Codex** (`.codex/hooks.json`, same handlers including PreCompact plus PermissionRequest), and **pi** (`@earendil-works/pi-coding-agent`) via a thin bundled `src/simba/pi/extension/simba.ts` bridge that forwards pi lifecycle events to the daemon's `POST /hook/{event}` endpoint (CLI fallback). Install per runtime with `simba install` / `simba codex-install` / `simba pi-install`.
+**Three runtimes, one Python core:**
 
-### claude-tailor (tailor-nano)
+| Runtime | Registration | Events |
+|---------|--------------|--------|
+| Claude Code | `.claude-plugin/hooks.json` | the 8 above |
+| Codex | `.codex/hooks.json` | same, minus PostToolBatch, plus PermissionRequest |
+| pi | `~/.pi/agent/extensions/simba.ts` | bridges lifecycle events to the daemon's `POST /hook/{event}` (CLI fallback) |
 
-- `src/hook.js` — Post-conversation hook that reads transcript JSONL, detects errors via regex patterns, normalizes them for clustering (line numbers → `:LINE:COL`, paths → `/PATH/`), and appends reflection entries to `.simba/tailor/reflections.jsonl`
-- `src/install.js` — Installer that creates dirs, copies hooks, registers in `.claude/settings.local.json`, handles CLAUDE.md merge/overwrite/skip
-- `src/session-start.sh` — Reinjects patterns at session start
-- `commands/` — Slash commands: `/mark` (checkpoints), `/recall` (search history), `/test` (run tests), `/reflect` (analyze patterns)
-- Budget constraint: <300 LOC total, zero npm dependencies, Node.js built-ins only
+Install per runtime: `simba install` / `simba codex-install` / `simba pi-install`.
 
-### claude-memory
+## Subsystems (`src/simba/`)
 
-- `server.js` — Express daemon (port 8741) with LanceDB vector database
-- `services/embeddings.js` — In-process GGUF embedding via llama-cpp-python with async queue
-- `services/vector-db.js` — LanceDB operations (store, search, duplicate detection at 0.92 similarity threshold)
-- `routes/` — REST API: POST `/store`, POST `/recall`, GET `/health`, GET `/stats`, GET `/list`, DELETE `/memory/:id`
-- `hooks/` — 4 hooks: session-start (daemon auto-start), user-prompt-submit (prompt recall), pre-tool-use (thinking-based recall), pre-compact (transcript export)
-- `skills/` — `/memories-learn` (extract learnings from transcripts), `/memories-sanitize` (review/remove invalid memories)
+| Package | Role |
+|---------|------|
+| `memory/` | Semantic memory daemon (port 8741) — LanceDB vectors + SQLite FTS5 mirror, hybrid RRF recall, decay/hygiene/promotions |
+| `tailor/` | Stop-hook error capture → `reflections` table |
+| `guardian/` | CORE rule extraction from `.claude/rules/CORE_INSTRUCTIONS.md` + `[✓ rules]` signal check |
+| `search/` | Per-project session memory and semantic search integration |
+| `kg/` | Knowledge graph: facts, BM25/FTS retrieval, injection |
+| `rlm/` | Recursive Language Model layer — lossless transcript navigation |
+| `episodes/` | Episodic consolidation (L2): roll a session's memories into one EPISODE |
+| `reflection/` | Cross-session insight synthesis (L4) |
+| `doctrine/` | Intent-primed doctrine + mandated preflight |
+| `redirect/` | Steer bare tool calls to more efficient tooling |
+| `workflow/` | Embedded pure-Python durable-workflow engine (queue + lease) |
+| `orchestration/` | Async agent dispatch, status tracking, process management |
+| `eval/` | Recall-quality benchmarks (LoCoMo, LongMemEval, HaluMem) |
+| `neuron/` | Neuro-symbolic logic server (Datalog/Z3 MCP) |
+| `transcripts/`, `sessions/` | Transcript resolution, indexing, distillation |
+| `llm/` | Synchronous in-process LLM client (rerank, extraction) |
+| `codex/`, `pi/`, `harness/` | Per-runtime adapters and shared harness plumbing |
+
+### memory daemon
+
+- HTTP API: `POST /store`, `POST /recall`, `GET /health`, `GET /stats`, `GET /list`,
+  `DELETE /memory/{id}`, `POST /hook/{event}`, `POST /maintenance/run`, `POST /compact`,
+  `GET /digest`, `POST /memory/{id}/feedback`, `POST /restart`
+- Embeddings in-process via llama-cpp-python (GGUF, auto-downloaded); no external embedding service
+- Embedding model: Nemotron-3-Embed-1B Q8_0 GGUF (2048-d); task prefixes `passage: ` on store, `query: ` on recall
+- Similarity: 0.35 min for recall, 0.92 for duplicate detection
 - Memory types: GOTCHA, WORKING_SOLUTION, PATTERN, DECISION, FAILURE, PREFERENCE
 
-### claude-turbo-search
+### tailor
 
-- `scripts/` — Setup scripts for dependencies, file suggestions, MCP server, memory DB, vector search, hooks
-- `hooks/` — Pre-prompt search (simple file suggestions) and RAG context injection
-- `skills/` — `/turbo-index` (5-phase setup), `/qmd` (semantic search), `/remember`, `/memory-stats`, `/token-stats`
-- Plugin distribution via `.claude-plugin/plugin.json` and `marketplace.json`
+- `hook.py` — reads the transcript tail, detects errors via regex, normalizes them for clustering
+  (line numbers → `:LINE:COL`, paths → `/PATH/`), writes rows to the `reflections` table in
+  `.simba/simba.db`. Invoked from `hooks/stop.py` and `simba codex-finalize`.
+  `.simba/tailor/reflections.jsonl` is the legacy store, read only by `simba db migrate`.
+  `normalize_snippet()` / `detect_error()` are also reused by `transcripts/distill.py`.
+- `session_start.py` — the `Time: … | Git: …` context line emitted at SessionStart.
+- `status.py` — error-frequency/co-occurrence helpers. Currently has no production caller
+  (tests only).
+- Read path: `memory/maintenance.py::_cluster_repeat_failures` groups reflections by signature and
+  surfaces REPEAT FAILURE clusters (read-only, every heartbeat). Inspect with
+  `simba db reflections [--limit N] [--type T]`.
 
-### claude-md-memory-guardian
+### guardian
 
-- `hooks/extract-core.sh` — Extracts content between `<!-- CORE -->` tags from CLAUDE.md
-- `hooks/check-signal.sh` — Checks responses for `[✓ rules]` signal; missing → re-inject full CLAUDE.md
+- Extracts `SIMBA:core` marker blocks from `.claude/rules/CORE_INSTRUCTIONS.md` and re-injects them
+  on every prompt. Scan is deliberately limited to top-level `CLAUDE.md`, `AGENTS.md`, and
+  `.claude/rules/{core_filename}` — broader scanning caused verbosity blowups.
+- Checks responses for the `[✓ rules]` signal; missing → re-inject.
+- `simba markers audit` checks marker health.
 
-## Python Project (src/simba)
-
-Uses uv for dependency management, hatchling for builds, ruff for linting/formatting.
+## Build & Test Commands
 
 ```bash
 uv sync                           # Create venv and install deps
-uv run pytest                     # Run tests
+uv run pytest                     # Run all tests
 uv run pytest -x                  # Stop on first failure
 uv run pytest -k "test_name"      # Run specific test
 uv run ruff check src/ tests/     # Lint
@@ -79,71 +114,27 @@ uv run ruff format src/ tests/    # Format (black-compatible)
 uv run ruff check --fix src/      # Auto-fix lint issues
 ```
 
-Source layout: `src/simba/` (PEP 621 src layout with hatchling).
-
-## Build & Test Commands
-
-### claude-tailor (only project with tests)
-
-```bash
-cd claude-tailor
-npm test                          # Run all 48 tests (node:test runner)
-npm run test:watch                # Watch mode
-node src/install.js               # Install into current project
-node src/install.js --dry-run     # Simulate installation
-node src/install.js --force       # Overwrite existing files
-```
-
-Test framework: Node.js native `node:test` + `node:assert`. Tests use temporary directories, subprocess spawning, and Arrange-Act-Assert pattern.
-
-### claude-memory
-
-```bash
-cd claude-memory
-npm install                       # Install dependencies
-npm start                         # Start daemon on port 8741
-npm run dev                       # Start with --watch for development
-./install.sh                      # Install to system location (~/.local/share/claude-memory or ~/Library/Application Support/claude-memory)
-./uninstall.sh                    # Remove installation
-```
-
-The embedding model (Nemotron-3-Embed-1B Q8_0 GGUF, 2048-d, ~1.1 GB) is auto-downloaded from Hugging Face on first daemon startup.
-
-### claude-turbo-search
-
-```bash
-# Install as Claude Code plugin
-claude plugin marketplace add iagocavalcante/claude-turbo-search
-claude plugin install claude-turbo-search@claude-turbo-search-dev
-
-# Or run setup scripts directly
-cd claude-turbo-search
-./scripts/install-deps.sh         # Install ripgrep, fzf, jq, bun, qmd
-./scripts/setup-hooks.sh          # Simple mode
-./scripts/setup-hooks.sh --rag    # RAG mode (recommended)
-./scripts/setup-hooks.sh --remove # Remove hooks
-```
-
-### claude-md-memory-guardian
-
-```bash
-# Install as Claude Code plugin
-claude plugin marketplace add brannon-bowden/claude-md-memory-guardian
-claude plugin install memory-guardian@brannon-bowden
-```
+Python >= 3.13, uv for dependency management, setuptools build backend, PEP 621 src layout.
 
 ## Key Patterns
 
-**Module systems differ**: `claude-tailor` uses ESM (`"type": "module"`), `claude-memory` uses CommonJS (`"type": "commonjs"`). Respect this when modifying imports.
+**All config via `simba config`**: every configurable value is a field on a `@configurable`
+dataclass, gettable/settable via `simba config get/set <section>.<key>`. No hidden constants, no
+env-var-only config. Note the daemon freezes config at startup — most changes need a restart.
 
-**Hook I/O protocol**: Hooks receive JSON on stdin with fields like `transcript_path`, `cwd`, `source`. They output JSON to stdout with structure `{ hookSpecificOutput: { hookEventName, additionalContext } }`.
+**Append-only storage**: LanceDB for vectors, JSONL for transcripts, SQLite tables for reflections
+and derived indexes. Never overwrite memory files.
 
-**Error normalization** (claude-tailor): Errors are normalized before clustering — line numbers, hex addresses, large numbers, and paths are replaced with tokens to group similar errors together.
+**Error normalization** (tailor): errors are normalized before clustering — line numbers, hex
+addresses, large numbers, and paths are replaced with tokens so similar errors group together.
 
-**Append-only storage**: Both `claude-tailor` (reflections.jsonl) and `claude-memory` (LanceDB) use append-only patterns. Never overwrite memory files.
+**Daemon lifecycle**: the SessionStart hook checks daemon health, auto-starts if down, and polls up
+to 15 times at 300ms intervals before giving up.
 
-**Daemon lifecycle** (claude-memory): The SessionStart hook checks daemon health, auto-starts if down, and polls up to 15 times at 300ms intervals before giving up.
+**Bounded reads**: hooks must never slurp whole transcripts — multi-GB rollout files exist. Use
+`hooks/_tail.py` bounded readers; unbounded `read_text()`/`read_bytes()` on transcripts is a
+regression (see the RSS watchdog incidents in `docs/plans/`).
 
-## Node Version
-
-All projects require Node.js >= 18.0.0.
+**SoTA levers graduate to default-ON**: a daemon lever measured (real, attributed, re-runnable A/B)
+to reach SoTA-or-at-par flips its default to `True` in the same change. Default-OFF stays the rule
+for unmeasured, situational, or negative levers.

@@ -13,9 +13,9 @@ re-injects them after context compaction.
 ## Critical Constraints
 
 - **Pure Python**: All code lives under `src/simba/`. No Node.js, no external services.
-- **Append-only storage**: Never overwrite memory files — LanceDB for vectors, JSONL for transcripts/reflections
+- **Append-only storage**: Never overwrite memory files — LanceDB for vectors, JSONL for transcripts, SQLite for reflections
 - **Hook I/O protocol**: Read JSON from stdin, write `{ hookSpecificOutput: { hookEventName, additionalContext } }` to stdout
-- **Hooks are plugin-level**: Registered via `.claude-plugin/hooks.json`, invoked as `uv run python -m simba.hooks.<name>`
+- **Hooks are plugin-level**: Registered via `.claude-plugin/hooks.json`, invoked as `simba hook <Event>`
 - **No external embedding services**: llama-cpp-python loads Nemotron-3-Embed-1B Q8_0 GGUF in-process. Task prefixes: "passage: " (store), "query: " (recall)
 - **Memory content cap = `memory.max_content_length` (default 200)**: Enforced on storage; use the context field for details. Single source of truth — `simba.memory.config.resolve_max_content_length()` drives both enforcement and the "keep content under N chars" guidance in every extraction/digest/episode/reflection prompt. Never hardcode the number.
 - **All config via `simba config`**: Every configurable value must be a field on a `@configurable` dataclass, gettable/settable via `simba config get/set <section>.<key>`. No hidden constants or env-var-only config.
@@ -47,7 +47,7 @@ uv run ruff check --fix src/      # Auto-fix lint
 ## Environment
 
 - Source layout: `src/simba/` (PEP 621, setuptools build backend)
-- Python >= 3.12, uv for dependency management, ruff for lint/format
+- Python >= 3.13, uv for dependency management, ruff for lint/format
 - Memory daemon port: 8741 (configurable via `simba config set memory.port`)
 - Embedding model: Nemotron-3-Embed-1B Q8_0 (2048-d, ~1.1 GB GGUF, auto-downloaded from Hugging Face)
 - DB path: `.simba/memory/memories.lance` (LanceDB)
@@ -61,8 +61,8 @@ uv run ruff check --fix src/      # Auto-fix lint
 <!-- BEGIN SIMBA:workflow -->
 ## Workflow
 
-- 6 Claude Code hooks: SessionStart, UserPromptSubmit, PreToolUse, PostToolUse, PreCompact, Stop
-- Codex hooks (`.codex/hooks.json`): same set minus PreCompact, plus PermissionRequest
+- 8 Claude Code hooks: SessionStart, UserPromptSubmit, PreToolUse, PostToolUse, PostToolBatch, PreCompact, Stop, SubagentStop
+- Codex hooks (`.codex/hooks.json`): same set minus PostToolBatch, plus PermissionRequest
 - pi extension (`~/.pi/agent/extensions/simba.ts`): subscribes to session_start, before_agent_start, agent_end, session_before_compact; bridges to `simba` via daemon HTTP (CLI fallback). Installed by `simba pi-install`.
 - Daemon auto-starts on SessionStart (polls 15x at 300ms intervals)
 - PreCompact exports transcripts to ~/.claude/transcripts/{sessionId}/
