@@ -252,16 +252,38 @@ def kg_add(
     is *event* time (when the fact was true in the world) — pass it when the
     narrative date is known, else leave ``None`` (unspecified).
 
-    Returns ``"added"`` on success, or ``"exists"`` when an edge with the same
-    ``(subject, predicate, object, project_path, valid_from)`` already exists
-    (UNIQUE collision).  ``project_path`` defaults to the current repo's
-    stable project id.
+    Returns ``"added"`` on success, or ``"exists"`` when the same fact is
+    already open: an edge with the same ``(subject, predicate, object,
+    project_path, occurred_at)`` and no ``valid_to``, or a UNIQUE collision on
+    ``valid_from``.  Re-asserting an open fact is a no-op, so repeated
+    extraction cannot pile up copies (spector #1220: one fact grew to ~247k
+    edges that way).  ``project_path`` defaults to the current repo's stable
+    project id.
     """
     if project_path is None:
         project_path = simba.db.resolve_project_id()
     now = _now()
     with simba.db.connect():
         subject, object = _canonicalize(subject, object, project_path)
+        occurred = (
+            KgEdge.occurred_at.is_null()
+            if occurred_at is None
+            else KgEdge.occurred_at == occurred_at
+        )
+        already_open = (
+            KgEdge.select(KgEdge.id)
+            .where(
+                (KgEdge.subject == subject)
+                & (KgEdge.predicate == predicate)
+                & (KgEdge.object == object)
+                & (KgEdge.project_path == project_path)
+                & (KgEdge.valid_to.is_null())
+                & occurred
+            )
+            .exists()
+        )
+        if already_open:
+            return "exists"
         try:
             KgEdge.create(
                 subject=subject,
