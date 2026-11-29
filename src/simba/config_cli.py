@@ -28,6 +28,7 @@ def _ensure_registry() -> None:
     import simba.episodes.config
     import simba.eval.bench_config  # registers the "bench" section
     import simba.eval.config
+    import simba.eval.corpus_doctor  # registers the "corpus_doctor" section
     import simba.eval.embedders.config  # registers the "embedders" section
     import simba.guardian.config
     import simba.hooks.config
@@ -42,6 +43,7 @@ def _ensure_registry() -> None:
     import simba.search.config
     import simba.sessions.messages  # registers the "sessions" section
     import simba.sync.config
+    import simba.transcripts.config  # registers the "transcripts" section
     import simba.workflow.config  # noqa: F401 — registers the "workflow" section
 
 

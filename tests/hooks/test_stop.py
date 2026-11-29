@@ -210,6 +210,36 @@ class TestStopResponseBackfill:
         reason = _stop_context(out)
         assert "🦁☑" in reason
 
+    def test_last_assistant_message_covers_an_unflushed_final_message(
+        self, tmp_path, monkeypatch
+    ) -> None:
+        # Live false positive (2026-11-28): the transcript held only the turn's
+        # interim line when Stop ran; the closing message with both markers was
+        # in the payload's last_assistant_message (verified headless).
+        import simba.guardian.engagement_flag as ef
+
+        monkeypatch.setattr(ef, "_TMP_DIR", tmp_path)
+        self._patch_marker_cfg(monkeypatch)
+        ef.record_engagement("sess-bf-lam", ledger="🦁☑ recalled 2 (top 0.5)")
+        (tmp_path / "CLAUDE.md").write_text("# Project Rules\nFollow these rules.")
+
+        transcript = self._transcript(tmp_path, "Checking the log now.")
+        out = json.loads(
+            simba.hooks.stop.main(
+                {
+                    "transcript_path": str(transcript),
+                    "cwd": str(tmp_path),
+                    "session_id": "sess-bf-lam",
+                    "last_assistant_message": (
+                        "Done. 🦁☑ recalled 2 (top 0.5)\n\n[✓ rules]"
+                    ),
+                }
+            )
+        )
+        reason = _stop_context(out)
+        assert "ENGAGEMENT" not in reason
+        assert "MEMORY ALERT" not in reason
+
     def test_stale_prior_turn_text_is_not_this_turns_response(
         self, tmp_path, monkeypatch
     ) -> None:
