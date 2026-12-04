@@ -139,3 +139,32 @@ def render(event: str, result: CanonicalResult) -> str:
             return json.dumps({"stopReason": result.additional_context})
         return json.dumps({})
     return simba.hooks._io.context(event, result.additional_context)
+
+
+def merge_install_hooks(current: dict, defaults: dict, *, remove: bool) -> dict:
+    """Update only Simba's command hooks in Claude's settings."""
+    if not isinstance(current, dict):
+        raise ValueError("expected a Claude hooks object")
+    merged = current.copy()
+    for event, defaults_for_event in defaults.items():
+        command = defaults_for_event[0]["hooks"][0]["command"]
+        groups = current.get(event, [])
+        if remove:
+            remaining = []
+            for group in groups:
+                hooks = [h for h in group["hooks"] if not _is_install_hook(h, command)]
+                if hooks or not group["hooks"]:
+                    remaining.append({**group, "hooks": hooks})
+            if remaining:
+                merged[event] = remaining
+            else:
+                merged.pop(event, None)
+        elif not any(
+            _is_install_hook(h, command) for group in groups for h in group["hooks"]
+        ):
+            merged[event] = [*groups, *defaults_for_event]
+    return merged
+
+
+def _is_install_hook(hook: dict, command: str) -> bool:
+    return hook.get("type") == "command" and hook.get("command") == command
