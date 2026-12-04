@@ -9,10 +9,11 @@ changed — so it's update-correct and idempotent.
 
 from __future__ import annotations
 
-import typing
-
-if typing.TYPE_CHECKING:
-    import pathlib
+import importlib.resources
+import os
+import pathlib
+import stat
+import tempfile
 
 _SKILL_MD_NAMES = ("SKILL.md", "skill.md")
 
@@ -66,3 +67,77 @@ def sync_skills(src_dir: pathlib.Path, dest_dir: pathlib.Path) -> tuple[int, int
             else:
                 installed += 1
     return (installed, updated)
+
+
+def sync_guidance(path: pathlib.Path, *, remove: bool, host: str) -> None:
+    """Add, refresh, or remove Simba's marked section in a host instructions file."""
+    start = f"<!-- BEGIN SIMBA:{host}-memory -->"
+    end = f"<!-- END SIMBA:{host}-memory -->"
+    guidance = "\n".join(
+        (
+            start,
+            "## Simba memory",
+            "",
+            "Use the `simba-memory` skill when previous sessions, durable decisions, "
+            "or recurring failures could change the answer. Start with Simba context "
+            "already injected. Use the skill to find and verify source evidence and "
+            "to save durable, verified project learnings when the task calls for it.",
+            end,
+        )
+    )
+    try:
+        original = path.read_bytes().decode("utf-8")
+    except FileNotFoundError:
+        original = ""
+    starts = original.count(start)
+    ends = original.count(end)
+    if starts == ends == 0:
+        if not remove:
+            save_text(path, guidance + "\n\n" + original)
+        return
+    if starts != 1 or ends != 1 or original.index(end) < original.index(start):
+        raise ValueError("expected one complete Simba guidance section")
+    before, _, section = original.partition(start)
+    _, _, after = section.partition(end)
+    updated = before + (after.removeprefix("\n\n") if remove else guidance + after)
+    if updated != original:
+        save_text(path, updated)
+
+
+def save_text(path: pathlib.Path, content: str) -> None:
+    # Replace atomically, following an existing user-owned symlink to its target.
+    path = path.resolve()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        mode = stat.S_IMODE(path.stat().st_mode)
+    except FileNotFoundError:
+        mode = 0o600
+    with tempfile.NamedTemporaryFile(mode="wb", dir=path.parent, delete=False) as file:
+        temporary = pathlib.Path(file.name)
+        try:
+            file.write(content.encode("utf-8"))
+            file.close()
+            temporary.chmod(mode)
+            os.replace(temporary, path)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+
+MEMORY_SKILL = "simba-memory"
+
+
+def sync_memory_skill(
+    skills_dir: pathlib.Path, *, remove: bool = False
+) -> tuple[int, int]:
+    """Install the same packaged memory skill in any host's skill directory."""
+    target = skills_dir / MEMORY_SKILL
+    if remove:
+        (target / "SKILL.md").unlink(missing_ok=True)
+        if target.is_dir() and not any(target.iterdir()):
+            target.rmdir()
+        return (0, 0)
+    source = importlib.resources.files("simba") / "skills" / MEMORY_SKILL
+    existed = target.exists()
+    if not _sync_dir(source, target):
+        return (0, 0)
+    return (0, 1) if existed else (1, 0)

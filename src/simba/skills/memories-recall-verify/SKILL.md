@@ -51,12 +51,13 @@ Repeat once or twice with sharper terms. Broaden only if nothing returns:
 simba memory recall --limit 8 "<broader phrasing>"
 ```
 
-## Step 4 — Resolve conflicts by recency
+## Step 4 — Resolve conflicts with source evidence
 
-When two memories conflict, prefer the fresher one:
+When two memories conflict, use the `simba-memory` skill to check the source
+transcript or the current authoritative project files. Creation dates help
+locate later evidence. Check that the later source actually supersedes the
+earlier one before adopting its conclusion.
 
-- Recalled context tags the most recently created memory with
-  `recency="newest"` and shows each memory's `created` date — prefer it.
 - For knowledge-graph facts, the currently-valid edge is the one with no
   `valid_to`; check with `simba db facts` (it prints `occurred:` event dates).
 
