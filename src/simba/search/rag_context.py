@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING
 
 import simba.config
 import simba.db
+import simba.git_roots
 import simba.search.project_memory
 import simba.search.qmd
 import simba.search.qmd_index
@@ -18,10 +19,12 @@ if TYPE_CHECKING:
     import pathlib
 
 
-def _search_cfg():
+def _search_cfg(cwd: pathlib.Path | None = None):
     import simba.search.config
 
-    return simba.config.load("search")
+    if cwd is not None:
+        cwd = simba.db.find_repository_root(cwd) or cwd
+    return simba.config.load("search", root=cwd)
 
 
 _SKIP_PATTERNS = re.compile(
@@ -37,7 +40,7 @@ def build_context(prompt: str, cwd: pathlib.Path) -> str:
     so that failures never crash the hook.
     """
     # -- Guard checks -------------------------------------------------------
-    cfg = _search_cfg()
+    cfg = _search_cfg(cwd)
     if len(prompt) < cfg.min_query_length:
         return ""
     if _SKIP_PATTERNS.search(prompt):
@@ -78,6 +81,13 @@ def build_context(prompt: str, cwd: pathlib.Path) -> str:
             )
             if results:
                 lines: list[str] = []
+                roots = simba.git_roots.resolve(cwd)
+                if roots is not None and roots.checkout != roots.repository:
+                    lines.append(
+                        f"QMD collection: {collection}. Indexed snippets may reflect "
+                        "the primary checkout. Read files in the active worktree "
+                        "to verify branch-specific content."
+                    )
                 for entry in results:
                     lines.append(f"### {entry['path']} (relevance: {entry['score']})")
                     lines.append(f"```\n{entry['snippet']}\n```")

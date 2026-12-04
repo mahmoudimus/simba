@@ -25,6 +25,7 @@ import fastapi
 import httpx
 import uvicorn
 
+import simba.db
 import simba.memory.config
 import simba.memory.diagnostics
 import simba.memory.embedding_cache
@@ -378,7 +379,8 @@ def _resolve_db_path(config: simba.memory.config.MemoryConfig) -> pathlib.Path:
     """Resolve the database directory from config or default."""
     if config.db_path:
         return pathlib.Path(config.db_path)
-    return pathlib.Path.cwd() / _DEFAULT_DB_DIR
+    cwd = pathlib.Path.cwd()
+    return (simba.db.find_repository_root(cwd) or cwd) / _DEFAULT_DB_DIR
 
 
 def _embed_cache_model_id(config: simba.memory.config.MemoryConfig) -> str:
@@ -857,7 +859,7 @@ def main() -> None:
     parser.add_argument(
         "--db-path",
         default=None,
-        help=f"Database directory (default: cwd/{_DEFAULT_DB_DIR})",
+        help=f"Database directory (default: repository root/{_DEFAULT_DB_DIR})",
     )
     parser.add_argument(
         "--model-path",

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import pathlib
+import shlex
 
 import pytest
 
@@ -67,6 +69,106 @@ def test_codex_install_remove_calls_register_codex_with_remove(
     assert cli._cmd_codex_install(["--remove"]) == 0
 
     assert register_calls == [("codex", True)]
+
+
+def test_codex_install_merges_and_removes_only_simba_hooks(
+    codex_home, register_calls, monkeypatch, tmp_path, capsys
+) -> None:
+    codex_home.mkdir()
+    hooks_path = codex_home / "hooks.json"
+    external = {"type": "command", "command": "other-tool"}
+    wrapper = {"type": "command", "command": "wrapper simba hook SessionStart"}
+    legacy = {"type": "command", "command": "simba hook SessionStart", "timeout": 22}
+    hooks_path.write_text(
+        json.dumps(
+            {
+                "customSetting": True,
+                "hooks": {
+                    "SessionStart": [
+                        {
+                            "matcher": "startup|resume|clear|compact",
+                            "hooks": [external, legacy, wrapper],
+                        }
+                    ]
+                },
+            }
+        )
+    )
+    hooks_dir = tmp_path / ".codex"
+    hooks_dir.mkdir()
+    project_hooks = hooks_dir / "hooks.json"
+    project_contents = json.dumps({"hooks": {"SessionStart": [{"hooks": [legacy]}]}})
+    project_hooks.write_text(project_contents)
+    monkeypatch.chdir(tmp_path)
+    launched = tmp_path / "tools with spaces" / "simba"
+    launched.parent.mkdir()
+    launched.touch()
+    monkeypatch.setattr(cli.sys, "argv", [str(launched)])
+    config_path = codex_home / "config.toml"
+    config_path.write_text("[features]\nhooks = true\nother_flag = true\n")
+
+    assert cli._cmd_codex_install([]) == 0
+    installed = json.loads(hooks_path.read_text())
+    start = installed["hooks"]["SessionStart"][0]
+    assert start["matcher"] == "startup|resume|clear|compact"
+    assert start["hooks"][0] == external
+    assert start["hooks"][2] == wrapper
+    assert start["hooks"][1]["timeout"] == 22
+    assert shlex.split(start["hooks"][1]["command"]) == [
+        str(launched),
+        "hook",
+        "SessionStart",
+        "--client",
+        "codex",
+    ]
+    assert installed["hooks"]["SessionStart"][1]["matcher"] == "fork"
+    assert list(installed["hooks"]) == list(cli._CODEX_HOOK_EVENTS)
+    assert installed["customSetting"] is True
+    assert project_hooks.read_text() == project_contents
+    assert "duplicate" in capsys.readouterr().out.lower()
+    snapshot = hooks_path.read_bytes()
+    assert cli._cmd_codex_install([]) == 0
+    assert hooks_path.read_bytes() == snapshot
+
+    assert cli._cmd_codex_install(["--remove"]) == 0
+    assert json.loads(hooks_path.read_text()) == {
+        "customSetting": True,
+        "hooks": {
+            "SessionStart": [
+                {
+                    "matcher": "startup|resume|clear|compact",
+                    "hooks": [external, wrapper],
+                }
+            ]
+        },
+    }
+    assert config_path.read_text() == "[features]\nhooks = true\nother_flag = true\n"
+
+
+@pytest.mark.parametrize("payload", ["{invalid", '{"hooks": {"Stop": true}}'])
+def test_codex_install_preserves_invalid_hooks_file(
+    codex_home, register_calls, payload
+) -> None:
+    codex_home.mkdir()
+    hooks_path = codex_home / "hooks.json"
+    hooks_path.write_text(payload)
+
+    assert cli._cmd_codex_install([]) == 1
+    assert cli._cmd_codex_install(["--remove"]) == 1
+    assert hooks_path.read_text() == payload
+    assert not (codex_home / "config.toml").exists()
+    assert register_calls == []
+
+
+def test_codex_install_preserves_invalid_config(codex_home, register_calls) -> None:
+    codex_home.mkdir()
+    config_path = codex_home / "config.toml"
+    config_path.write_text("[features\n")
+
+    assert cli._cmd_codex_install([]) == 1
+    assert config_path.read_text() == "[features\n"
+    assert not (codex_home / "hooks.json").exists()
+    assert register_calls == []
 
 
 def test_install_exit_code_survives_register_error(

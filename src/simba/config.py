@@ -16,6 +16,8 @@ import pathlib
 import tomllib
 from typing import Any, TypeVar
 
+import simba.git_roots
+
 T = TypeVar("T")
 
 _REGISTRY: dict[str, type] = {}
@@ -50,13 +52,12 @@ def _local_path(root: pathlib.Path) -> pathlib.Path:
 
 
 def _find_root(root: pathlib.Path | None = None) -> pathlib.Path:
-    """Locate the project root (repo root or cwd)."""
-    if root is not None:
-        return root
-    import simba.db
-
-    found = simba.db.find_repo_root(pathlib.Path.cwd())
-    return found if found is not None else pathlib.Path.cwd()
+    """Use shared repository config from a linked checkout."""
+    cwd = pathlib.Path.cwd() if root is None else root
+    roots = simba.git_roots.resolve(cwd)
+    if roots is not None and (root is None or roots.checkout != roots.repository):
+        return roots.repository
+    return cwd
 
 
 # ---------------------------------------------------------------------------

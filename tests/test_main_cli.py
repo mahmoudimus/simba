@@ -1450,32 +1450,66 @@ def test_memory_normalize_scopes_dry_run(monkeypatch, capsys) -> None:
     assert "2 memories" in out
 
 
-def test_memory_normalize_scopes_run_flag(monkeypatch, capsys) -> None:
+def test_memory_normalize_scopes_run_requires_repo(capsys) -> None:
+    assert cli._memory_normalize_scopes(["--run"]) == 1
+    assert "--run requires --repo" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("apply", [False, True])
+def test_memory_normalize_scopes_repo(monkeypatch, capsys, tmp_path, apply) -> None:
     import httpx
 
     import simba.hooks._memory_client
 
+    # The resolver accepts a .git directory for an ordinary checkout.
+    root = tmp_path.resolve()
+    (root / ".git").mkdir()
     monkeypatch.setattr(simba.hooks._memory_client, "daemon_url", lambda: "http://x")
     captured: dict[str, object] = {}
 
-    class _Resp:
-        def raise_for_status(self) -> None:
-            return None
-
-        def json(self) -> dict:
-            return {"run": True, "changed": 0, "folds": []}
-
     def _fake_post(url, json=None, timeout=0.0):
+        captured["url"] = url
         captured["json"] = json
-        return _Resp()
+        return httpx.Response(
+            200,
+            json={"repo": str(root), "run": apply, "changed": 0, "folds": []},
+            request=httpx.Request("POST", url),
+        )
 
     monkeypatch.setattr(httpx, "post", _fake_post)
 
-    rc = cli._memory_normalize_scopes(["--run"])
+    args = ["--repo", str(root)]
+    if apply:
+        args += ["--run"]
+    rc = cli._memory_normalize_scopes(args)
 
     assert rc == 0
-    assert captured["json"] == {"run": True}
+    assert captured["url"] == "http://x/scopes/normalize/repository"
+    assert captured["json"] == {"repo": str(root), "run": apply}
     assert "nothing to fold" in capsys.readouterr().out
+
+
+def test_memory_normalize_scopes_rejects_unconfirmed_repo(
+    monkeypatch, capsys, tmp_path
+) -> None:
+    import httpx
+
+    import simba.hooks._memory_client
+
+    (tmp_path / ".git").mkdir()
+    monkeypatch.setattr(simba.hooks._memory_client, "daemon_url", lambda: "http://x")
+
+    def _fake_post(url, **kwargs):
+        return httpx.Response(
+            200,
+            json={"run": False, "changed": 1, "folds": []},
+            request=httpx.Request("POST", url),
+        )
+
+    monkeypatch.setattr(httpx, "post", _fake_post)
+
+    assert cli._memory_normalize_scopes(["--repo", str(tmp_path)]) == 1
+    assert "did not confirm" in capsys.readouterr().err
 
 
 def test_memory_promote_lists_candidates(monkeypatch, capsys) -> None:
@@ -2405,6 +2439,21 @@ def test_cmd_codex_extract_uses_codex_session_path(
     out = capsys.readouterr().out
     assert str(codex_jsonl) in out
     assert 'session-source "abc123"' in out
+
+
+def test_scoped_codex_transcript_lookup_skips_unknown_checkout(
+    tmp_path: pathlib.Path,
+    monkeypatch,
+) -> None:
+    codex_home = tmp_path / "codex"
+    monkeypatch.setattr(cli, "_codex_home", lambda: codex_home)
+    monkeypatch.chdir(tmp_path)
+    source = codex_home / "sessions" / "rollout-2026-02-20T08-33-13-legacy.jsonl"
+    source.parent.mkdir(parents=True)
+    source.write_text(json.dumps({"type": "session_meta", "payload": {"id": "legacy"}}))
+
+    assert cli._latest_codex_transcript_metadata(str(tmp_path)) is None
+    assert cli._latest_codex_transcript_metadata()["session_id"] == "legacy"
 
 
 def test_latest_codex_transcript_uses_rollout_filename_timestamp(

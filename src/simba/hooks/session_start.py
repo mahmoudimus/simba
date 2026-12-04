@@ -10,6 +10,7 @@ import json
 import os
 import pathlib
 import subprocess
+import sys
 import time
 
 import httpx
@@ -82,8 +83,10 @@ def _auto_start_daemon(cwd: pathlib.Path | None = None) -> bool:
     if simba.memory.config.resolve_malloc_stack_logging(cwd):
         env["MallocStackLogging"] = "lite"
     try:
+        # Use the installed Simba runtime from the checkout that owns its state.
         subprocess.Popen(
-            ["uv", "run", "python", "-m", "simba.memory.server"],
+            [sys.executable, "-m", "simba.memory.server"],
+            cwd=log_path.parent.parent.parent,
             stdout=log_file,
             stderr=log_file,
             start_new_session=True,

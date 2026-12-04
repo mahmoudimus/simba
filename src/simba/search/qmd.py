@@ -12,6 +12,8 @@ import re
 import shutil
 import subprocess
 
+import simba.git_roots
+
 _STOP_WORDS = frozenset(
     {
         "the",
@@ -167,23 +169,34 @@ def collection_paths(config: pathlib.Path | None = None) -> dict[str, str]:
 
 
 def collection_for(cwd: pathlib.Path, config: pathlib.Path | None = None) -> str | None:
-    """Return the qmd collection that indexes *cwd*, or ``None``.
-
-    The innermost collection whose directory contains *cwd* wins. A collection
-    that merely sits below *cwd*, or one for another project, does not match,
-    so a prompt never pulls snippets from unrelated repositories.
-    """
+    """Return the innermost collection for cwd, preferring the primary checkout."""
     try:
         here = pathlib.Path(cwd).resolve()
-    except OSError:
+    except (OSError, RuntimeError, ValueError):
         return None
+    paths = collection_paths(config)
+    roots = simba.git_roots.resolve(here)
+    if roots is not None and roots.checkout != roots.repository:
+        primary_path = roots.repository / here.relative_to(roots.checkout)
+        shared = _collection_at(primary_path, paths, within=roots.repository)
+        if shared is not None:
+            return shared
+        return _collection_at(here, paths, within=roots.checkout)
+    return _collection_at(here, paths)
+
+
+def _collection_at(
+    cwd: pathlib.Path, paths: dict[str, str], *, within: pathlib.Path | None = None
+) -> str | None:
     best: tuple[int, str] | None = None
-    for name, raw in collection_paths(config).items():
+    for name, raw in paths.items():
         try:
             root = pathlib.Path(raw).expanduser().resolve()
-        except OSError:
+        except (OSError, RuntimeError, ValueError):
             continue
-        if here == root or root in here.parents:
+        if within is not None and root != within and within not in root.parents:
+            continue
+        if cwd == root or root in cwd.parents:
             depth = len(root.parts)
             if best is None or depth > best[0]:
                 best = (depth, name)

@@ -9,6 +9,9 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
+import pathlib
+
+import simba.db
 
 
 @dataclasses.dataclass
@@ -23,6 +26,13 @@ class Pointer:
         return dataclasses.asdict(self)
 
 
+def config_root(cwd: str | pathlib.Path | None) -> pathlib.Path | None:
+    if not cwd:
+        return None
+    path = pathlib.Path(cwd)
+    return simba.db.find_repository_root(path) or path
+
+
 def pointers_from_memories(memories, cwd, *, provider=None):
     """Turn recalled memory dicts into transcript pointers (no recall I/O).
 
@@ -34,7 +44,8 @@ def pointers_from_memories(memories, cwd, *, provider=None):
     import simba.rlm.transcripts
 
     if provider is None:
-        provider = simba.rlm.transcripts.TranscriptProvider(simba.config.load("rlm"))
+        cfg = simba.config.load("rlm", root=config_root(cwd))
+        provider = simba.rlm.transcripts.TranscriptProvider(cfg)
 
     pointers: list[Pointer] = []
     for m in memories:
@@ -57,7 +68,7 @@ def route(query, cwd, *, max_pointers=None, provider=None):
     import simba.hooks._memory_client
     import simba.rlm.config  # ensures the "rlm" section is registered
 
-    cfg = simba.config.load("rlm")
+    cfg = simba.config.load("rlm", root=config_root(cwd))
     if max_pointers is None:
         max_pointers = cfg.default_max_pointers
 

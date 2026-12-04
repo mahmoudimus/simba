@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING
 
 import simba._vendor.peewee as pw
 import simba.config
+import simba.git_roots
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator
@@ -115,18 +116,15 @@ def connect(cwd: pathlib.Path | None = None) -> Generator[pw.SqliteDatabase]:
 
 
 def find_repo_root(cwd: pathlib.Path) -> pathlib.Path | None:
-    """Walk up from *cwd* looking for a ``.git`` directory.
+    """Return the Git checkout containing cwd, including linked worktrees."""
+    roots = simba.git_roots.resolve(cwd)
+    return roots.checkout if roots is not None else None
 
-    Returns the repo root path, or ``None`` if not found.
-    """
-    current = cwd.resolve()
-    while True:
-        if (current / ".git").is_dir():
-            return current
-        parent = current.parent
-        if parent == current:
-            return None
-        current = parent
+
+def find_repository_root(cwd: pathlib.Path) -> pathlib.Path | None:
+    """Return the primary checkout that owns shared repository state."""
+    roots = simba.git_roots.resolve(cwd)
+    return roots.repository if roots is not None else None
 
 
 def get_db_path(cwd: pathlib.Path | None = None) -> pathlib.Path:
@@ -137,7 +135,7 @@ def get_db_path(cwd: pathlib.Path | None = None) -> pathlib.Path:
     """
     if cwd is None:
         cwd = pathlib.Path.cwd()
-    root = find_repo_root(cwd)
+    root = find_repository_root(cwd)
     base = root if root is not None else cwd
     return base / ".simba" / "simba.db"
 

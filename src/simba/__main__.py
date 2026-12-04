@@ -4,11 +4,11 @@ Usage:
     simba install          Register hooks in current project
     simba install --global Register hooks globally (~/.claude/settings.json)
     simba install --remove Remove hooks (add --global for global)
-    simba codex-install    Install bundled skills for Codex (~/.codex/skills)
+    simba codex-install    Install user-level hooks, skills, and RLM for Codex
     simba update-qmd       Install/upgrade qmd (@tobilu/qmd); --dry-run, --backup
     simba bili setup       Configure Billion Context for simba (restore: undo)
     simba codex-install --remove
-                           Remove bundled Codex skills
+                           Remove Simba's user-level Codex integration
     simba codex-status     Check daemon health + transcript extraction status
     simba codex-extract    Show manual extraction prompt for pending transcript
     simba codex-extract --run --trace
@@ -29,8 +29,8 @@ Usage:
     simba memory reindex   Rebuild the hybrid-recall BM25 keyword mirror
     simba memory maintain  Run one decay+hygiene pass (shadow unless --apply)
     simba memory restart   Restart the daemon in place (os.execv self-exec)
-    simba memory normalize-scopes
-                           Fold worktree scopes onto repo roots (--run applies)
+    simba memory normalize-scopes [--repo PATH [--run]]
+                           Preview worktree scope changes or apply to one repo
     simba search <cmd>     Project memory operations
     simba sync <cmd>       Sync SQLite, LanceDB, and QMD
     simba stats            Show token economics and project statistics
@@ -146,6 +146,7 @@ def _apply_codex_feature_flag(
       - ``"migrated"`` (renamed legacy ``codex_hooks`` to ``hooks``)
       - ``"removed"`` (flag deleted)
       - ``"not-present"`` (remove called or file missing and not creating)
+      - ``"invalid"`` (file could not be parsed or features was not a table)
 
     When ``create_if_missing`` is false and the file doesn't exist, this
     returns ``"not-present"`` without creating anything — used for the
@@ -159,12 +160,14 @@ def _apply_codex_feature_flag(
     if config_path.exists():
         try:
             data = tomllib.loads(config_path.read_text())
-        except (OSError, tomllib.TOMLDecodeError):
-            data = {}
+        except (OSError, ValueError):
+            return "invalid"
     elif not create_if_missing:
         return "not-present"
 
     features = data.setdefault("features", {})
+    if not isinstance(features, dict):
+        return "invalid"
     had_legacy = features.pop(_CODEX_HOOKS_FLAG_LEGACY, None) is not None
 
     if remove:
@@ -234,12 +237,15 @@ def _build_hooks_config() -> dict:
 
 # Matchers used in per-project .codex/hooks.json
 _CODEX_TOOL_MATCHER = "Bash|apply_patch|Edit|Write"
-_CODEX_SESSION_MATCHER = "startup|resume|clear|compact"
+_CODEX_SESSION_MATCHER = "startup|resume|clear|compact|fork"
 _CODEX_COMPACT_MATCHER = "manual|auto"
 
 
-def _build_codex_hooks_config() -> dict:
-    """Build the hooks dict for a per-project .codex/hooks.json."""
+def _build_codex_hooks_config(command_prefix: list[str] | None = None) -> dict:
+    """Build a Codex hook file, with an optional absolute command prefix."""
+    import shlex
+
+    command_prefix = command_prefix or ["simba"]
     hooks: dict = {}
     for event in _CODEX_HOOK_EVENTS:
         timeout_ms = _HOOK_TIMEOUTS[event]
@@ -250,7 +256,9 @@ def _build_codex_hooks_config() -> dict:
                     "type": "command",
                     # --client codex so the daemon attributes Codex traffic
                     # deterministically (no reliable Codex env marker at hook time).
-                    "command": f"simba hook {event} --client codex",
+                    "command": shlex.join(
+                        [*command_prefix, "hook", event, "--client", "codex"]
+                    ),
                     "timeout": timeout_s,
                 }
             ]
@@ -430,10 +438,10 @@ def _latest_codex_transcript_metadata(
     # Newest-first; with a target, return the newest whose cwd matches it.
     for latest in sorted(candidates, key=_session_sort_key, reverse=True):
         sid, cwd = _read_codex_session_meta(latest)
+        if target is not None and (not cwd or _norm_path(cwd) != target):
+            continue
         session_id = sid or latest.stem
         proj = cwd or str(pathlib.Path.cwd())
-        if target is not None and _norm_path(proj) != target:
-            continue
 
         fingerprint = codex_ledger.transcript_fingerprint(latest)
         status = codex_ledger.status_for(
@@ -788,28 +796,50 @@ def _cmd_install(args: list[str]) -> int:
 
 
 def _cmd_codex_install(args: list[str]) -> int:
-    """Install or remove bundled skills + hook feature flag for Codex."""
+    """Install or remove Simba's user-level Codex hooks, skills, and RLM."""
+    from simba.codex import hooks_install
+
     remove = "--remove" in args
-    skills_dir = _codex_home() / "skills"
-    config_path = _codex_home() / "config.toml"
+    home = _codex_home()
+    skills_dir = home / "skills"
+    config_path = home / "config.toml"
+    hooks_path = home / "hooks.json"
+    defaults = _build_codex_hooks_config(hooks_install.command_prefix())["hooks"]
+    try:
+        existing = hooks_install.load(hooks_path, defaults)
+        updated = hooks_install.merge(existing, defaults, remove=remove)
+        flag_status = _ensure_codex_feature_flag() if not remove else None
+        if flag_status == "invalid":
+            raise ValueError(f"cannot read Codex feature settings in {config_path}")
+        if updated != existing:
+            hooks_install.save(hooks_path, updated)
+    except (OSError, ValueError) as exc:
+        print(
+            f"Could not configure Codex hooks in {hooks_path}: {exc}", file=sys.stderr
+        )
+        return 1
 
     if remove:
         removed = _remove_codex_skills(skills_dir)
+        if updated != existing:
+            print(f"Simba's Codex hooks removed from {hooks_path}")
         print(f"Codex skills removed from {skills_dir}")
         if removed:
             print(f"  {removed} skill(s) removed")
-        flag_status = _ensure_codex_feature_flag(remove=True)
-        if flag_status == "removed":
-            print(f"  [features] hooks removed from {config_path}")
         _register_simba_rlm("codex", remove=True)
         return 0
 
+    print(f"Simba's user-level Codex hooks are configured in {hooks_path}")
+    print("Review and trust the hooks in Codex Settings > Hooks or CLI /hooks.")
+    for source in hooks_install.duplicate_sources(pathlib.Path.cwd(), defaults):
+        print(
+            f"Potential duplicate Simba hooks in {source}. Review that source in Codex."
+        )
     skills_dir.mkdir(parents=True, exist_ok=True)
     installed = _install_codex_skills(skills_dir)
     print(f"Codex skills installed in {skills_dir}")
     if installed:
         print(f"  {installed} skill(s) installed")
-    flag_status = _ensure_codex_feature_flag()
     if flag_status == "added":
         print(f"  [features] hooks = true set in {config_path}")
     elif flag_status == "migrated":
@@ -1848,7 +1878,7 @@ Subcommands:
     feedback Mark a recalled memory as good or bad (feeds decay ranking)
     maintain Run one decay+hygiene maintenance pass (shadow unless --apply)
     restart  Restart the daemon in place (os.execv self-exec)
-    normalize-scopes Fold worktree scopes onto repo roots (dry-run unless --run)
+    normalize-scopes Preview worktree scope changes (apply with --repo PATH --run)
     promote  List usage-triggered promotion candidates (spec 33)
     import-curated Mirror curated markdown memories into the daemon
     gaps     List knowledge gaps — queries asked often, answered poorly
@@ -2772,27 +2802,48 @@ def _memory_import_curated(args: list[str]) -> int:
 
 
 def _memory_normalize_scopes(args: list[str]) -> int:
-    """Fold linked-worktree scopes onto their main repo root (spec 33).
-
-    Usage: simba memory normalize-scopes [--run]
-
-    Dry-run by default: prints the fold plan without touching anything.
-    """
+    """Preview scope changes by default, or apply to one explicit repository."""
     import httpx
 
+    import simba.git_roots
     import simba.hooks._memory_client
 
-    payload: dict[str, object] = {}
-    if "--run" in args:
-        payload["run"] = True
-        args = [a for a in args if a != "--run"]
-    if args:
-        print("Usage: simba memory normalize-scopes [--run]", file=sys.stderr)
+    apply = "--run" in args
+    remaining = list(args)
+    if apply:
+        remaining.remove("--run")
+    usage = "Usage: simba memory normalize-scopes [--repo PATH [--run]]"
+    if not remaining and apply:
+        print(f"Error: --run requires --repo PATH.\n{usage}", file=sys.stderr)
         return 1
+    if remaining and (
+        len(remaining) != 2 or remaining[0] != "--repo" or remaining[1].startswith("--")
+    ):
+        print(usage, file=sys.stderr)
+        return 1
+
+    repo = None
+    endpoint = "/scopes/normalize"
+    payload: dict[str, object] = {}
+    if remaining:
+        candidate = pathlib.Path(remaining[1]).expanduser()
+        roots = simba.git_roots.resolve(candidate) if candidate.is_dir() else None
+        if roots is None:
+            print("Error: --repo must name an existing Git checkout", file=sys.stderr)
+            return 1
+        repo = str(roots.repository)
+        endpoint += "/repository"
+        payload = {"repo": repo, "run": apply}
 
     url = simba.hooks._memory_client.daemon_url()
     try:
-        resp = httpx.post(f"{url}/scopes/normalize", json=payload, timeout=120.0)
+        resp = httpx.post(f"{url}{endpoint}", json=payload, timeout=120.0)
+        if repo and resp.status_code == 404:
+            print(
+                "Error: the running daemon does not support repo-scoped migration",
+                file=sys.stderr,
+            )
+            return 1
         resp.raise_for_status()
         body = resp.json()
     except httpx.HTTPError as exc:
@@ -2802,7 +2853,15 @@ def _memory_normalize_scopes(args: list[str]) -> int:
         print(f"Error: invalid daemon response: {exc}", file=sys.stderr)
         return 1
 
-    mode = "applied" if body.get("run") else "dry-run"
+    if repo and (body.get("repo") != repo or body.get("run") is not apply):
+        print(
+            "Error: daemon response did not confirm the requested repo and mode",
+            file=sys.stderr,
+        )
+        return 1
+    mode = "applied" if apply else "dry-run"
+    if repo:
+        mode = f"{mode}, {repo}"
     folds = body.get("folds") or []
     if not folds:
         print(f"scope normalize ({mode}): nothing to fold")
