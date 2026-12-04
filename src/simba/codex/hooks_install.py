@@ -3,13 +3,29 @@
 from __future__ import annotations
 
 import json
+import os
 import pathlib
 import shlex
 import shutil
+import stat
 import sys
+import tempfile
 import tomllib
 
-from simba.skill_install import save_text
+_GUIDANCE_START = "<!-- BEGIN SIMBA:codex-memory -->"
+_GUIDANCE_END = "<!-- END SIMBA:codex-memory -->"
+_GUIDANCE = "\n".join(
+    (
+        _GUIDANCE_START,
+        "## Simba memory",
+        "",
+        "Use the `simba-memory` skill when previous sessions, durable decisions, or "
+        "recurring failures could change the answer. Start with Simba context already "
+        "injected. Use the skill to find and verify source evidence and to save "
+        "durable, verified project learnings when the task calls for it.",
+        _GUIDANCE_END,
+    )
+)
 
 
 def command_prefix() -> list[str]:
@@ -119,7 +135,51 @@ def merge(data: dict, defaults: dict, *, remove: bool) -> dict:
 
 
 def save(path: pathlib.Path, data: dict) -> None:
-    save_text(path, json.dumps(data, indent=2) + "\n")
+    _save_text(path, json.dumps(data, indent=2) + "\n")
+
+
+def sync_guidance(path: pathlib.Path, *, remove: bool) -> None:
+    """Add, refresh, or remove only Simba's marked AGENTS.md section."""
+    try:
+        original = path.read_bytes().decode("utf-8")
+    except FileNotFoundError:
+        original = ""
+    starts = original.count(_GUIDANCE_START)
+    ends = original.count(_GUIDANCE_END)
+    if starts == ends == 0:
+        if not remove:
+            _save_text(path, _GUIDANCE + "\n\n" + original)
+        return
+    if (
+        starts != 1
+        or ends != 1
+        or original.index(_GUIDANCE_END) < original.index(_GUIDANCE_START)
+    ):
+        raise ValueError("expected one complete Simba guidance section")
+    before, _, section = original.partition(_GUIDANCE_START)
+    _, _, after = section.partition(_GUIDANCE_END)
+    updated = before + (after.removeprefix("\n\n") if remove else _GUIDANCE + after)
+    if updated != original:
+        _save_text(path, updated)
+
+
+def _save_text(path: pathlib.Path, content: str) -> None:
+    # Replace atomically, following an existing user-owned symlink to its target.
+    path = path.resolve()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        mode = stat.S_IMODE(path.stat().st_mode)
+    except FileNotFoundError:
+        mode = 0o600
+    with tempfile.NamedTemporaryFile(mode="wb", dir=path.parent, delete=False) as file:
+        temporary = pathlib.Path(file.name)
+        try:
+            file.write(content.encode("utf-8"))
+            file.close()
+            temporary.chmod(mode)
+            os.replace(temporary, path)
+        finally:
+            temporary.unlink(missing_ok=True)
 
 
 def duplicate_sources(cwd: pathlib.Path, defaults: dict) -> list[pathlib.Path]:

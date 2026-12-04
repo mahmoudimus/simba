@@ -669,7 +669,7 @@ def _bundled_codex_skill_names() -> list[str]:
     skills_pkg = importlib.resources.files("simba") / "codex_skills"
     if not skills_pkg.is_dir():
         return []
-    return [si.MEMORY_SKILL] + [
+    return [
         d.name
         for d in skills_pkg.iterdir()
         if d.is_dir() and si.find_skill_md(d) is not None
@@ -684,9 +684,6 @@ def _install_codex_skills(skills_dir: pathlib.Path) -> int:
 
     src = importlib.resources.files("simba") / "codex_skills"
     installed, updated = si.sync_skills(src, skills_dir)
-    memory_installed, memory_updated = si.sync_memory_skill(skills_dir)
-    installed += memory_installed
-    updated += memory_updated
     if installed:
         print(f"  + {installed} codex skill(s) installed")
     if updated:
@@ -726,18 +723,11 @@ def _cmd_install(args: list[str]) -> int:
     project.  Use ``--global`` to write to ~/.claude/settings.json
     instead.
     """
-    from simba.harness.adapters.claude import merge_install_hooks
-    from simba.skill_install import save_text, sync_guidance
-
     remove = "--remove" in args
     is_global = "--global" in args
 
     if is_global:
-        config_dir = os.environ.get("CLAUDE_CONFIG_DIR")
-        settings_path = (
-            pathlib.Path(config_dir).expanduser() / "settings.json"
-            if config_dir else _GLOBAL_SETTINGS
-        )
+        settings_path = _GLOBAL_SETTINGS
     else:
         settings_path = pathlib.Path.cwd() / ".claude" / "settings.local.json"
 
@@ -748,33 +738,25 @@ def _cmd_install(args: list[str]) -> int:
     if settings_path.exists():
         settings = json.loads(settings_path.read_text())
 
-    skills_dir = settings_path.parent / "skills"
-    guidance_path = settings_path.parent / "CLAUDE.md"
-    try:
-        hooks = merge_install_hooks(
-            settings.get("hooks", {}), _build_hooks_config(), remove=remove
-        )
-        sync_guidance(guidance_path, remove=remove, host="claude")
-    except (KeyError, TypeError, ValueError, OSError) as exc:
-        print(f"Could not configure Claude Code: {exc}", file=sys.stderr)
-        return 1
-    if hooks:
-        settings["hooks"] = hooks
+    if is_global:
+        skills_dir = pathlib.Path.home() / ".claude" / "skills"
     else:
-        settings.pop("hooks", None)
+        skills_dir = pathlib.Path.cwd() / ".claude" / "skills"
 
     simba_permission = "Bash(simba:*)"
 
     project_dir = pathlib.Path.cwd()
 
     if remove:
+        if "hooks" in settings:
+            del settings["hooks"]
         perms = settings.get("permissions", {})
         allow = perms.get("allow", [])
         if simba_permission in allow:
             allow.remove(simba_permission)
             perms["allow"] = allow
             settings["permissions"] = perms
-        save_text(settings_path, json.dumps(settings, indent=2) + "\n")
+        settings_path.write_text(json.dumps(settings, indent=2) + "\n")
         print("Simba hooks removed from", settings_path)
         removed = _remove_skills(skills_dir)
         if removed:
@@ -784,11 +766,12 @@ def _cmd_install(args: list[str]) -> int:
         _register_simba_rlm("claude", remove=True)
         return 0
 
+    settings["hooks"] = _build_hooks_config()
     perms = settings.setdefault("permissions", {})
     allow = perms.setdefault("allow", [])
     if simba_permission not in allow:
         allow.append(simba_permission)
-    save_text(settings_path, json.dumps(settings, indent=2) + "\n")
+    settings_path.write_text(json.dumps(settings, indent=2) + "\n")
     scope = "global" if is_global else "project"
     print(f"Simba hooks registered ({scope}) in {settings_path}")
     hooks_list = ", ".join(_CLAUDE_HOOK_EVENTS)
@@ -815,7 +798,6 @@ def _cmd_install(args: list[str]) -> int:
 def _cmd_codex_install(args: list[str]) -> int:
     """Install or remove Simba's user-level Codex hooks, skills, and RLM."""
     from simba.codex import hooks_install
-    from simba.skill_install import sync_guidance
 
     remove = "--remove" in args
     home = _codex_home()
@@ -839,7 +821,7 @@ def _cmd_codex_install(args: list[str]) -> int:
 
     guidance_path = home / "AGENTS.md"
     try:
-        sync_guidance(guidance_path, remove=remove, host="codex")
+        hooks_install.sync_guidance(guidance_path, remove=remove)
     except (OSError, ValueError) as exc:
         print(f"Could not update {guidance_path}: {exc}", file=sys.stderr)
         return 1
@@ -1702,7 +1684,6 @@ def _cmd_pi_install(args: list[str]) -> int:
     import importlib.resources
 
     import simba.pi.install
-    from simba.skill_install import sync_guidance, sync_memory_skill
 
     remove = "--remove" in args
     home = _pi_agent_home()
@@ -1721,10 +1702,8 @@ def _cmd_pi_install(args: list[str]) -> int:
 
     try:
         managed_rlm = simba.pi.install.sync_rlm_server(mcp_path, remove=remove)
-        sync_guidance(home / "AGENTS.md", remove=remove, host="pi")
-        sync_memory_skill(home / "skills", remove=remove)
     except (OSError, ValueError) as exc:
-        print(f"Could not configure Pi in {home}: {exc}", file=sys.stderr)
+        print(f"Could not update {mcp_path}: {exc}", file=sys.stderr)
         return 1
 
     if remove:
