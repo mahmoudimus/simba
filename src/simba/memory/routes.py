@@ -16,6 +16,7 @@ import sys
 import time
 import typing
 import uuid
+from collections import Counter
 
 import fastapi
 import fastapi.concurrency
@@ -24,6 +25,7 @@ import starlette.middleware.base
 import starlette.requests
 import starlette.responses
 
+import simba.git_roots
 import simba.harness.client
 import simba.harness.core
 import simba.memory.anticipated
@@ -95,6 +97,18 @@ def _fts_set_project(fts_path: str, memory_id: str, project_path: str) -> None:
 def _fts_retarget(fts_path: str, old: str, new: str) -> None:
     with simba.memory.fts.connect(fts_path):
         simba.memory.fts.retarget_project(old, new)
+
+
+def _normalize_write_scope(project_path: str, config: typing.Any) -> str:
+    return simba.memory.vector_db.normalize_project_path(
+        project_path,
+        resolve_worktrees=getattr(config, "scope_normalize_worktrees", True),
+    )
+
+
+def _is_tool_rule_scope(project_path: str | None) -> bool:
+    # Rule hooks use opaque project IDs, including user-configured IDs.
+    return bool(project_path and not pathlib.PurePath(project_path).is_absolute())
 
 
 def _directory_size_bytes(path: pathlib.Path) -> int | None:
@@ -789,11 +803,10 @@ async def store_memory(body: StoreRequest, request: fastapi.Request) -> dict:
     # Normalize the scope path to an absolute, symlink-resolved path (spec 26) so
     # the client's resolved ancestor chain can match it by string membership. An
     # empty (global) path stays empty. With scope_normalize_worktrees (spec 33),
-    # a linked worktree additionally folds onto its main repository root.
-    project_path = simba.memory.vector_db.normalize_project_path(
-        body.project_path,
-        resolve_worktrees=getattr(config, "scope_normalize_worktrees", False),
-    )
+    # a linked worktree additionally maps to its primary checkout's scope.
+    project_path = body.project_path
+    if body.type != "TOOL_RULE" or not _is_tool_rule_scope(project_path):
+        project_path = _normalize_write_scope(project_path, config)
 
     text_to_embed = body.content + (f" {body.context}" if body.context else "")
     try:
@@ -1156,14 +1169,15 @@ async def _recall_memories_impl(body: RecallRequest, request: fastapi.Request) -
 
     filters = dict(body.filters)
     filters.update(parsed_query.route_filters)
-    if body.project_path:
-        recall_scope = body.project_path
-        # Worktree fold (spec 33): recall from a linked worktree matches the
-        # main-root scope stores normalize onto. Off ⇒ raw path, byte-identical.
-        if getattr(config, "scope_normalize_worktrees", False):
-            recall_scope = simba.memory.vector_db.normalize_project_path(
-                recall_scope, resolve_worktrees=True
-            )
+    recall_scope = body.project_path
+    if recall_scope:
+        # Project IDs are opaque. Only filesystem scopes can belong to a
+        # worktree or have a symlink-resolved path.
+        if (
+            getattr(config, "scope_normalize_worktrees", True)
+            and pathlib.PurePath(recall_scope).is_absolute()
+        ):
+            recall_scope = _normalize_write_scope(recall_scope, config)
         filters["projectPath"] = recall_scope
 
     # Hierarchical (ancestor-prefix) recall (spec 26): when the lever is on AND the
@@ -1174,9 +1188,26 @@ async def _recall_memories_impl(body: RecallRequest, request: fastapi.Request) -
     if getattr(config, "hierarchical_recall", False) and body.project_scopes:
         filters["hierarchical_recall"] = True
         filters["project_scopes"] = list(body.project_scopes)
+        if getattr(config, "scope_normalize_worktrees", True):
+            filters["project_scopes"] = list(
+                dict.fromkeys(
+                    _normalize_write_scope(scope, config)
+                    if pathlib.PurePath(scope).is_absolute()
+                    else scope
+                    for scope in body.project_scopes
+                )
+            )
         filters["hierarchical_recall_include_global"] = bool(
             getattr(config, "hierarchical_recall_include_global", True)
         )
+    elif _is_tool_rule_scope(recall_scope) and filters.get("types") == ["TOOL_RULE"]:
+        # Older daemons mistakenly resolved these IDs relative to their cwd.
+        filters["hierarchical_recall"] = True
+        filters["project_scopes"] = [
+            recall_scope,
+            simba.memory.vector_db.normalize_project_path(recall_scope),
+        ]
+        filters["hierarchical_recall_include_global"] = False
 
     # On a HyDE cache miss, warm the cache off the hot path so the next identical
     # query gets the LLM answer for its 2nd arm (this recall serves the fallback).
@@ -1412,64 +1443,103 @@ async def recall_ack(body: RecallAckRequest, request: fastapi.Request) -> dict:
 
 
 class ScopeNormalizeRequest(pydantic.BaseModel):
-    # False (default) = dry run: report the fold plan, touch nothing.
     run: bool = False
+
+
+class RepositoryScopeNormalizeRequest(ScopeNormalizeRequest):
+    repo: str
 
 
 @router.post("/scopes/normalize")
 async def normalize_scopes(
     body: ScopeNormalizeRequest, request: fastapi.Request
 ) -> dict:
-    """Fold linked-worktree scopes onto their main repository root (spec 33).
+    """Preview all worktree and symlink scope changes."""
+    if body.run:
+        raise fastapi.HTTPException(
+            status_code=422,
+            detail="Applying scope changes requires an explicit repository",
+        )
+    return await _scope_changes(request)
 
-    The one-time migration for pre-fold rows (the audit found one repo
-    sharded 4 ways across its worktrees). Dry-run by default; ``run=true``
-    applies one LanceDB update per distinct old path (bounded version churn)
-    plus the FTS-mirror retarget, then drops cached recalls.
-    """
-    table = request.app.state.table
 
-    # Only `projectPath` is read below -- never `vector`/`content` (2026-07-18).
-    rows = await table.query().select(["projectPath"]).to_list()
-    folds: dict[str, dict] = {}
-    for row in rows:
-        old = row.get("projectPath") or ""
+@router.post("/scopes/normalize/repository")
+async def normalize_repository_scopes(
+    body: RepositoryScopeNormalizeRequest, request: fastapi.Request
+) -> dict:
+    """Preview or apply scope changes for one verified repository."""
+    candidate = pathlib.Path(body.repo)
+    roots = simba.git_roots.resolve(candidate) if candidate.is_absolute() else None
+    if roots is None or not candidate.is_dir():
+        raise fastapi.HTTPException(
+            status_code=422,
+            detail="repo must be an absolute path in an existing Git checkout",
+        )
+    if not body.run:
+        return await _scope_changes(request, repo=roots.repository)
+
+    state = request.app.state
+    lock = getattr(state, "scope_migration_lock", None)
+    if lock is None:
+        lock = state.scope_migration_lock = asyncio.Lock()
+    async with lock:
+        return await _scope_changes(request, repo=roots.repository, run=True)
+
+
+def plan_scope_changes(
+    paths: typing.Iterable[str], repo: pathlib.Path | None = None
+) -> list[dict[str, typing.Any]]:
+    """Build a plan using path counts and the actual Git owner for each scope."""
+    plan: list[dict[str, typing.Any]] = []
+    for old, count in sorted(Counter(paths).items()):
         # Only absolute filesystem paths are candidates: the corpus also
         # carries opaque project-id hashes (the rules keying), and resolving
-        # one relative to the daemon cwd would corrupt the scope — caught by
-        # the first live dry-run.
+        # one relative to the daemon cwd would corrupt the scope.
         if not old or not pathlib.PurePath(old).is_absolute():
             continue
+        if repo is not None:
+            roots = simba.git_roots.resolve(pathlib.Path(old))
+            if roots is None or roots.repository != repo:
+                continue
         new = simba.memory.vector_db.normalize_project_path(old, resolve_worktrees=True)
         if new != old:
-            entry = folds.setdefault(old, {"to": new, "count": 0})
-            entry["count"] += 1
+            plan.append({"from": old, "to": new, "count": count})
+    return plan
 
-    plan = [
-        {"from": old, "to": entry["to"], "count": entry["count"]}
-        for old, entry in sorted(folds.items())
-    ]
-    changed = sum(entry["count"] for entry in folds.values())
 
-    if body.run and folds:
-        fts_path = getattr(request.app.state, "fts_path", None)
-        for old, entry in folds.items():
-            escaped = old.replace("'", "''")
-            await table.update(
-                updates={"projectPath": entry["to"]},
-                where=f"projectPath = '{escaped}'",
-            )
-            if fts_path:
-                try:
-                    await asyncio.to_thread(_fts_retarget, fts_path, old, entry["to"])
-                except Exception:
-                    logger.debug("[scopes] fts retarget failed", exc_info=True)
-        recall_cache = getattr(request.app.state, "recall_cache", None)
-        if recall_cache is not None:
-            recall_cache.clear()
+async def _scope_changes(
+    request: fastapi.Request, *, repo: pathlib.Path | None = None, run: bool = False
+) -> dict:
+    state = request.app.state
+    table = state.table
+    rows = await table.query().select(["projectPath"]).to_list()
+    plan = await asyncio.to_thread(
+        plan_scope_changes, (row.get("projectPath") or "" for row in rows), repo
+    )
+    changed = sum(entry["count"] for entry in plan)
+    if run and plan:
+        fts_path = getattr(state, "fts_path", None)
+        try:
+            for entry in plan:
+                old, new = entry["from"], entry["to"]
+                # Move the mirror first. If Lance fails, a retry still sees
+                # the old Lance scope and the FTS update is idempotent.
+                if fts_path:
+                    await asyncio.to_thread(_fts_retarget, fts_path, old, new)
+                escaped = old.replace("'", "''")
+                await table.update(
+                    updates={"projectPath": new}, where=f"projectPath = '{escaped}'"
+                )
+        finally:
+            recall_cache = getattr(state, "recall_cache", None)
+            if recall_cache is not None:
+                recall_cache.clear()
         logger.info("[scopes] folded %d memories across %d scopes", changed, len(plan))
 
-    return {"run": bool(body.run), "changed": changed, "folds": plan}
+    result = {"run": run, "changed": changed, "folds": plan}
+    if repo is not None:
+        result["repo"] = str(repo)
+    return result
 
 
 @router.get("/promotions/candidates")
@@ -2104,9 +2174,14 @@ def _list_filter_where(
     if type:
         clauses.append(f"type = {simba.memory.hybrid._lance_literal(type)}")
     if project_path:
-        clauses.append(
-            f"projectPath = {simba.memory.hybrid._lance_literal(project_path)}"
-        )
+        current = simba.memory.hybrid._lance_literal(project_path)
+        if type == "TOOL_RULE" and _is_tool_rule_scope(project_path):
+            legacy = simba.memory.hybrid._lance_literal(
+                simba.memory.vector_db.normalize_project_path(project_path)
+            )
+            clauses.append(f"projectPath IN ({current}, {legacy})")
+        else:
+            clauses.append(f"projectPath = {current}")
     if session_source:
         clauses.append(
             f"sessionSource = {simba.memory.hybrid._lance_literal(session_source)}"
@@ -2399,8 +2474,8 @@ async def patch_memory(
     if body.project_path is not None:
         # Normalize the scope path on patch too (spec 26) so a moved memory keeps
         # the same absolute/resolved form the store path uses.
-        new_project_path = simba.memory.vector_db.normalize_project_path(
-            body.project_path
+        new_project_path = _normalize_write_scope(
+            body.project_path, request.app.state.config
         )
         updates["projectPath"] = new_project_path
     if body.session_source is not None:

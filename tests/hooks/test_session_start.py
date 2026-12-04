@@ -6,6 +6,7 @@ import io
 import json
 import os
 import subprocess
+import sys
 import unittest.mock
 
 import pytest
@@ -90,6 +91,7 @@ class TestSessionStartHook:
         captured: dict = {}
 
         def _fake_popen(args, **kwargs):
+            captured["args"] = args
             captured.update(kwargs)
             return unittest.mock.MagicMock()
 
@@ -113,6 +115,8 @@ class TestSessionStartHook:
         log_path = tmp_path / ".simba" / "memory" / "daemon.log"
         assert log_path.exists()
 
+        assert captured["args"] == [sys.executable, "-m", "simba.memory.server"]
+        assert captured["cwd"] == tmp_path
         assert captured["stdout"] is not subprocess.DEVNULL
         assert captured["stderr"] is not subprocess.DEVNULL
         assert isinstance(captured["stdout"], io.IOBase)

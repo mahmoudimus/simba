@@ -41,7 +41,8 @@ def _rlm_pointer_context(memories: list[dict], cwd_str: str | None) -> str:
     import simba.rlm.config  # registers the "rlm" section
     import simba.rlm.recall
 
-    if not simba.config.load("rlm").inject_pointers:
+    root = simba.rlm.recall.config_root(cwd_str)
+    if not simba.config.load("rlm", root=root).inject_pointers:
         return ""
     pointers = simba.rlm.recall.pointers_from_memories(memories, cwd_str)
     nav = {}

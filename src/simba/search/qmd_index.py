@@ -24,6 +24,7 @@ import subprocess
 import sys
 import time
 
+import simba.git_roots
 import simba.search.qmd
 
 _RETRY_SECONDS = 24 * 3600
@@ -38,20 +39,9 @@ def state_dir() -> pathlib.Path:
 
 
 def project_root(cwd: pathlib.Path) -> pathlib.Path | None:
-    """Return the git work-tree root containing *cwd*, or ``None``."""
-    try:
-        out = subprocess.run(
-            ["git", "-C", str(cwd), "rev-parse", "--show-toplevel"],
-            capture_output=True,
-            text=True,
-            timeout=2,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return None
-    top = out.stdout.strip()
-    if out.returncode != 0 or not top:
-        return None
-    return pathlib.Path(top).resolve()
+    """Return the primary checkout to index for cwd."""
+    roots = simba.git_roots.resolve(cwd)
+    return roots.repository if roots is not None else None
 
 
 def mounts() -> list[tuple[str, str]]:

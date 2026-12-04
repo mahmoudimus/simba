@@ -339,8 +339,9 @@ def _maybe_dispatch_rlm_digest(session_id: str, cwd: str, msg_count: int) -> Non
     import simba.rlm.config  # registers the "rlm" section
     import simba.rlm.engine
     import simba.rlm.jobs
+    import simba.rlm.recall
 
-    cfg = simba.config.load("rlm")
+    cfg = simba.config.load("rlm", root=simba.rlm.recall.config_root(cwd))
     engine = simba.rlm.engine.get_engine(cfg)
     if engine is None:
         return

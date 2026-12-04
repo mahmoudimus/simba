@@ -131,7 +131,7 @@ def cmd_edit(*, global_flag: bool, root: Path) -> int:
     if global_flag:
         path = simba.config._global_path()
     else:
-        path = simba.config._local_path(root)
+        path = simba.config._local_path(simba.config._find_root(root))
 
     path.parent.mkdir(parents=True, exist_ok=True)
     if not path.exists():

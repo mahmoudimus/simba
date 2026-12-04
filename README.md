@@ -123,23 +123,45 @@ Codex's event set differs slightly: it supports `PreCompact` and also exposes a
 Run `simba codex-install` to set up everything Codex needs:
 
 ```bash
-simba codex-install           # Installs Codex skills + sets [features] hooks = true
-                              # (also migrates the deprecated codex_hooks key)
-simba codex-install --remove  # Removes both skills and the feature flag
+simba codex-install           # Install user-level hooks, skills, and the RLM MCP server
+simba codex-install --remove  # Remove Simba's user-level Codex integration
 ```
 
-The first time you open a Codex session in a project that ships `.codex/hooks.json`,
-Codex will prompt you to trust it — accept so hooks load. The hooks invoke
-the same `simba hook <Event>` dispatcher used by Claude Code; no extra step
-is needed beyond having `simba` on `PATH`. Codex may launch multiple matching
-command hooks for the same event concurrently, so Simba's compaction path is
-fail-soft, idempotent, and does not assume it runs before or after another hook.
+The installer merges Simba's definitions into `$CODEX_HOME/hooks.json` (usually
+`~/.codex/hooks.json`). The commands use an absolute entry point so local
+desktop chats and CLI sessions can load them from any checkout, including
+linked worktrees. Review the definitions in **Settings > Hooks** or CLI
+`/hooks` and trust them once. Codex asks you to review them again if they change.
+
+Codex combines user and project hook sources. If a project already declares
+Simba hooks, disable the duplicate project definitions or remove those entries
+from the project file. Review individual entries to keep its other hooks active.
+Uninstalling Simba keeps other definitions and the shared Codex hooks setting.
+
+### Linked worktrees
+
+Linked worktrees use the primary checkout's Simba config, project database,
+and QMD collection. Semantic memory maps to the equivalent path in the
+primary checkout, including package scopes. QMD snippets from the primary
+checkout are labeled so you can check branch-specific details in the active
+worktree. Sessions keep their own worktree and transcript paths.
+
+For a single daemon across repositories, set `memory.db_path` globally to the
+absolute directory of the existing memory store shown by `simba codex-status`.
+This also selects the same store if a hook starts the daemon from another
+repository while the normal daemon service is down.
+
+After updating the memory daemon, preview old semantic-memory scopes for one
+repository with `simba memory normalize-scopes --repo /path/to/repo`. The preview
+shows each source and destination with a row count. `--run` requires `--repo`
+and applies that repository's plan to the vector and keyword stores. This
+command does not merge legacy worktree-local SQLite databases.
 
 ### Skills + CLI
 
 ```bash
-simba codex-install           # Install bundled Codex skills to $CODEX_HOME/skills
-simba codex-install --remove  # Remove bundled Codex skills
+simba codex-install           # Install user-level Codex integration
+simba codex-install --remove  # Remove Simba's user-level Codex integration
 simba codex-status            # Check daemon health + extraction status
 simba codex-status --auto-extract
                               # Explicit raw-JSONL fallback extraction
@@ -1270,8 +1292,8 @@ Each root is tried at most once a day. Only keyword (BM25) indexing runs; run
 simba install                 Register hooks + skills (project-local)
 simba install --global        Register hooks + skills (~/.claude/)
 simba install --remove        Remove hooks and skills
-simba codex-install           Install bundled Codex skills (~/.codex/skills)
-simba codex-install --remove  Remove bundled Codex skills
+simba codex-install           Install user-level Codex hooks, skills, and RLM
+simba codex-install --remove  Remove Simba's user-level Codex integration
 simba codex-status            Check daemon health + extraction status
 simba codex-status --auto-extract
                               Explicit raw-JSONL fallback extraction
@@ -1415,7 +1437,7 @@ New config sections can be added by decorating a dataclass with `@simba.config.c
 | Field | Default | Description |
 |-------|---------|-------------|
 | `port` | 8741 | Daemon listen port |
-| `db_path` | `""` (cwd/.simba/memory) | Database directory |
+| `db_path` | `""` (`.simba/memory` in the primary checkout or cwd) | Database directory |
 | `embedding_dims` | 2048 | Embedding vector dimensions |
 | `embedding_model` | nemotron-3-embed-1b | Default embedder (2026-11-23 `simba eval embedders` beat bge-large on LoCoMo + LongMemEval-S) |
 | `model_repo` | mradermacher/Nemotron-3-Embed-1B-BF16-GGUF | HuggingFace repo |
