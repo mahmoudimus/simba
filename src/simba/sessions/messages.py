@@ -31,6 +31,7 @@ _TAG_BLOCK_RE = re.compile(r"<(user|assistant|system|tool)>\s*(.*?)\s*</\1>", re
 @dataclasses.dataclass
 class SessionsConfig:
     search_limit: int = 20
+    evidence_enabled: bool = False
     # Skip parsing any transcript source larger than this (MB). 2026-07-20:
     # `run_index` in the daemon's executor slurped legacy multi-GB
     # transcript.jsonl copies via read_text()+splitlines -> 32GB MALLOC_LARGE

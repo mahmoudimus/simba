@@ -4,12 +4,9 @@ from __future__ import annotations
 
 import json
 import os
-from typing import TYPE_CHECKING
+from pathlib import Path
 
 from mcp.server.fastmcp import FastMCP
-
-if TYPE_CHECKING:
-    from pathlib import Path
 
 import simba.kg.store
 import simba.neuron.verify
@@ -206,6 +203,22 @@ def rlm_tail(transcript_id: str, n_lines: int = 20) -> str:
     return json.dumps(simba.rlm.service.get_service().tail(transcript_id, n_lines))
 
 
+@mcp.tool()
+def sessions_search(query: str) -> str:
+    """Search this checkout using distinctive terms. Read hits by message_id."""
+    from simba.sessions import evidence
+
+    return json.dumps(evidence.search(Path.cwd(), query), ensure_ascii=False)
+
+
+@mcp.tool()
+def sessions_read(message_id: int, offset: int = 0) -> str:
+    """Read a bounded indexed message window. Use offset to continue a long message."""
+    from simba.sessions import evidence
+
+    return json.dumps(evidence.read(Path.cwd(), message_id, offset), ensure_ascii=False)
+
+
 # --- Server entry point ---
 
 
@@ -217,7 +230,7 @@ def run_server(root_dir: Path | None = None, *, rlm_only: bool = False) -> None:
 
     if rlm_only:
         navigation = FastMCP("Simba RLM")
-        for tool in (rlm_grep, rlm_peek, rlm_window):
+        for tool in (rlm_grep, rlm_peek, rlm_window, sessions_search, sessions_read):
             navigation.add_tool(tool)
         navigation.run()
     else:

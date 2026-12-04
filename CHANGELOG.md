@@ -4,6 +4,10 @@
 
 ### Added
 
+- **Evidence on Demand (opt-in).** The RLM MCP server can search indexed
+  transcript messages in its checkout and read a bounded message window by
+  ID. The prompt hook adds a short search hint without touching the index.
+
 - **Raw session indexing and active task continuity.** Added a rebuildable
   SQLite/FTS session-message sidecar (`simba sessions index/search`) for exact
   transcript recovery without hook-context bloat, plus append-only active task

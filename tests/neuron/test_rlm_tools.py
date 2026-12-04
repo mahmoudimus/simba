@@ -47,4 +47,10 @@ def test_rlm_only_server_exposes_transcript_navigation(monkeypatch):
 
     monkeypatch.setattr(server.FastMCP, "run", run)
     server.run_server(rlm_only=True)
-    assert set(names) == {"rlm_grep", "rlm_peek", "rlm_window"}
+    assert set(names) == {
+        "rlm_grep",
+        "rlm_peek",
+        "rlm_window",
+        "sessions_search",
+        "sessions_read",
+    }

@@ -478,6 +478,17 @@ def run(hook_input: dict) -> CanonicalResult:
                     )
                 )
 
+    if cwd is not None and retrieval_allowed:
+        with contextlib.suppress(Exception):
+            from simba.sessions import evidence
+
+            if evidence.enabled(cwd):
+                lanes.append(
+                    simba.hooks.context_lanes.ContextLane(
+                        "session-evidence", evidence.GUIDANCE, 400
+                    )
+                )
+
     # 5. Engagement marker (spec 27): the simba-EMITTED 🦁☑ ledger of what this
     #    turn surfaced. Leads the injected context so it is the glanceable first
     #    line. Default-OFF → "" (byte-identical to today).

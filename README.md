@@ -877,6 +877,15 @@ SQLite/FTS sidecar over raw transcript messages in `.simba/simba.db`.
 index/span, role, transcript path, and file references. This is intentionally an
 operator/RLM navigation index; it does not add raw session text to hook context.
 
+For opt-in agent access, run `simba config set sessions.evidence_enabled true`
+from the checkout (use local config). Start the RLM MCP server in that checkout;
+it does not accept a caller-selected project. `sessions_search` returns short
+snippets from already-indexed messages; `sessions_read` takes a hit's
+`message_id` and returns a bounded window. The prompt hook provides guidance
+without running a search or injecting transcript text. Continue to use Billion
+Context for folds in the current conversation. See
+[Evidence on Demand](docs/plans/34-evidence-on-demand.md) for current limits and evals.
+
 **How lossless navigation works:**
 
 1. `rlm_recall("what did we decide about X")` → project-scoped vector recall returns **pointers** `{snippet, transcript_id, similarity, available}`.

@@ -5,9 +5,35 @@ from __future__ import annotations
 import json
 import unittest.mock
 
+import simba.config
 import simba.harness.client
 import simba.hooks.recall_query
 import simba.hooks.user_prompt_submit
+from simba.sessions import evidence
+
+
+def test_session_evidence_guidance_does_not_require_recall_or_query_the_index(
+    monkeypatch, tmp_path
+):
+    monkeypatch.setattr(
+        "simba.hooks._memory_client.recall_memories", lambda *a, **kw: []
+    )
+    monkeypatch.setattr("simba.search.rag_context.build_context", lambda *_: "")
+    search = unittest.mock.Mock()
+    monkeypatch.setattr(evidence, "search", search)
+    payload = {"prompt": "What was the exact migration command?", "cwd": str(tmp_path)}
+    assert (
+        evidence.GUIDANCE
+        not in simba.hooks.user_prompt_submit.run(payload).additional_context
+    )
+    simba.config.set_value(
+        "sessions", "evidence_enabled", True, scope="local", root=tmp_path
+    )
+    assert (
+        evidence.GUIDANCE
+        in simba.hooks.user_prompt_submit.run(payload).additional_context
+    )
+    search.assert_not_called()
 
 
 class TestPiQuotedReplyRecall:
