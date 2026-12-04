@@ -71,6 +71,34 @@ def test_codex_install_remove_calls_register_codex_with_remove(
     assert register_calls == [("codex", True)]
 
 
+def test_codex_installer_manages_only_simba_guidance(codex_home, register_calls):
+    codex_home.mkdir()
+    path = codex_home / "AGENTS.md"
+    original = b"# My rules\r\n\r\nLeave this text as written."
+    path.write_bytes(original)
+
+    assert cli._cmd_codex_install([]) == 0
+    installed = path.read_bytes()
+    assert installed.endswith(original)
+    assert b"Use the `simba-memory` skill" in installed
+    assert cli._cmd_codex_install([]) == 0
+    assert path.read_bytes() == installed
+
+    assert cli._cmd_codex_install(["--remove"]) == 0
+    assert path.read_bytes() == original
+
+
+def test_codex_install_preserves_incomplete_guidance(codex_home, register_calls):
+    codex_home.mkdir()
+    path = codex_home / "AGENTS.md"
+    original = "<!-- BEGIN SIMBA:codex-memory -->\nUser text\n"
+    path.write_text(original)
+
+    assert cli._cmd_codex_install([]) == 1
+    assert path.read_text() == original
+    assert register_calls == []
+
+
 def test_codex_install_merges_and_removes_only_simba_hooks(
     codex_home, register_calls, monkeypatch, tmp_path, capsys
 ) -> None:

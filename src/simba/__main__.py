@@ -819,6 +819,13 @@ def _cmd_codex_install(args: list[str]) -> int:
         )
         return 1
 
+    guidance_path = home / "AGENTS.md"
+    try:
+        hooks_install.sync_guidance(guidance_path, remove=remove)
+    except (OSError, ValueError) as exc:
+        print(f"Could not update {guidance_path}: {exc}", file=sys.stderr)
+        return 1
+
     if remove:
         removed = _remove_codex_skills(skills_dir)
         if updated != existing:
@@ -838,6 +845,7 @@ def _cmd_codex_install(args: list[str]) -> int:
     skills_dir.mkdir(parents=True, exist_ok=True)
     installed = _install_codex_skills(skills_dir)
     print(f"Codex skills installed in {skills_dir}")
+    print(f"Simba memory guidance configured in {guidance_path}")
     if installed:
         print(f"  {installed} skill(s) installed")
     if flag_status == "added":

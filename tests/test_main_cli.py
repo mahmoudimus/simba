@@ -222,6 +222,7 @@ def test_install_codex_skills_copies_skill_and_agents(tmp_path: pathlib.Path) ->
     assert count >= 1
     assert (skills_dir / "simba-onboard" / "SKILL.md").is_file()
     assert (skills_dir / "simba-onboard" / "agents" / "openai.yaml").is_file()
+    assert (skills_dir / "simba-memory" / "SKILL.md").is_file()
 
 
 def test_remove_codex_skills_removes_installed_skill(tmp_path: pathlib.Path) -> None:
@@ -232,6 +233,7 @@ def test_remove_codex_skills_removes_installed_skill(tmp_path: pathlib.Path) -> 
 
     assert removed >= 1
     assert not (skills_dir / "simba-onboard").exists()
+    assert not (skills_dir / "simba-memory").exists()
 
 
 def test_cmd_codex_install_uses_codex_home_env(
