@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import pathlib
 import subprocess
@@ -335,6 +336,86 @@ def test_claude_runner_reports_errors(monkeypatch) -> None:
     monkeypatch.setattr(le.subprocess, "run", cap)
     with pytest.raises(le.ExtractionError, match="rate limited"):
         le.run_claude("PROMPT", model="claude-haiku-5-5")
+
+
+_REFUSAL = {
+    "type": "result",
+    "is_error": True,
+    "stop_reason": "refusal",
+    "safety_stops": 2,
+    "result": "API Error: safeguards flagged this message. Details: `[cyber]`",
+}
+
+
+def test_claude_runner_raises_refusal_on_safeguard_stop(monkeypatch) -> None:
+    # Shape captured from a real `claude -p` refusal (exit 1, 2026-12-09).
+    cap = _Capture(stdout=json.dumps(_REFUSAL), returncode=1)
+    monkeypatch.setattr(le.subprocess, "run", cap)
+    with pytest.raises(le.RefusalError, match=r"\[cyber\]"):
+        le.run_claude("PROMPT", model="claude-haiku-5-5")
+
+
+def test_claude_runner_other_failures_are_not_refusals(monkeypatch) -> None:
+    cap = _Capture(stdout="boom", returncode=1)
+    monkeypatch.setattr(le.subprocess, "run", cap)
+    with pytest.raises(le.ExtractionError) as info:
+        le.run_claude("PROMPT", model="claude-haiku-5-5")
+    assert not isinstance(info.value, le.RefusalError)
+
+
+def _fallback_cfg(models: str):
+    return dataclasses.replace(le._cfg(), refusal_fallback_models_claude=models)
+
+
+def test_claude_refusal_falls_back_through_models_in_order(monkeypatch) -> None:
+    tried = []
+
+    def fake(prompt, *, model, **_kw):
+        tried.append(model)
+        if model != "claude-opus-4-6":
+            raise le.RefusalError(f"{model} refused")
+        return "OK"
+
+    monkeypatch.setattr(le, "run_claude", fake)
+    cfg = _fallback_cfg("claude-opus-4-7, claude-opus-4-6")
+    assert le.runner_for("claude", cfg)("PROMPT") == "OK"
+    assert tried == ["claude-haiku-5-5", "claude-opus-4-7", "claude-opus-4-6"]
+
+
+def test_claude_fallback_is_only_for_refusals(monkeypatch) -> None:
+    tried = []
+
+    def fake(prompt, *, model, **_kw):
+        tried.append(model)
+        raise le.ExtractionError("timeout")
+
+    monkeypatch.setattr(le, "run_claude", fake)
+    with pytest.raises(le.ExtractionError, match="timeout"):
+        le.runner_for("claude", _fallback_cfg("claude-opus-4-6"))("PROMPT")
+    assert tried == ["claude-haiku-5-5"]
+
+
+def test_claude_all_refuse_raises_refusal(monkeypatch) -> None:
+    def fake(prompt, *, model, **_kw):
+        raise le.RefusalError(f"{model} refused")
+
+    monkeypatch.setattr(le, "run_claude", fake)
+    with pytest.raises(le.RefusalError, match="claude-opus-4-6 refused"):
+        le.runner_for("claude", _fallback_cfg("claude-opus-4-6"))("PROMPT")
+
+
+def test_claude_fallback_off_by_default(monkeypatch) -> None:
+    tried = []
+
+    def fake(prompt, *, model, **_kw):
+        tried.append(model)
+        raise le.RefusalError("refused")
+
+    monkeypatch.setattr(le, "run_claude", fake)
+    assert le._cfg().refusal_fallback_models_claude == ""
+    with pytest.raises(le.RefusalError):
+        le.runner_for("claude", le._cfg())("PROMPT")
+    assert tried == ["claude-haiku-5-5"]
 
 
 def test_codex_runner_uses_read_only_sandbox_and_schema(monkeypatch) -> None:

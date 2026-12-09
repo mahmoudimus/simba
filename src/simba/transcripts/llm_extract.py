@@ -30,6 +30,7 @@ import concurrent.futures
 import contextlib
 import dataclasses
 import fcntl
+import functools
 import io
 import json
 import os
@@ -86,6 +87,10 @@ LEARNINGS_SCHEMA: dict[str, typing.Any] = {
 
 class ExtractionError(RuntimeError):
     """A model run failed; the transcript stays pending."""
+
+
+class RefusalError(ExtractionError):
+    """The model declined the chunk (a safeguard refusal), not a crash."""
 
 
 @dataclasses.dataclass(frozen=True)
@@ -346,14 +351,19 @@ def run_claude(prompt: str, *, model: str, timeout: float = 900.0, heap_mb=1024)
         proc = _run_cli(
             cmd, stdin=prompt, cwd=tmp, env=_child_env(heap_mb), timeout=timeout
         )
+    try:
+        envelope = json.loads(proc.stdout)
+    except ValueError:
+        envelope = None
+    # A refusal exits 1 with a result envelope whose stop_reason says so.
+    if isinstance(envelope, dict) and envelope.get("stop_reason") == "refusal":
+        raise RefusalError(f"{model} refused: {str(envelope.get('result'))[:300]}")
     if proc.returncode != 0:
         raise ExtractionError(
             f"claude exited {proc.returncode}: {(proc.stderr or proc.stdout)[-500:]}"
         )
-    try:
-        envelope = json.loads(proc.stdout)
-    except ValueError as exc:
-        raise ExtractionError(f"claude output is not JSON: {exc}") from exc
+    if not isinstance(envelope, dict):
+        raise ExtractionError("claude output is not a JSON object")
     if envelope.get("is_error"):
         raise ExtractionError(f"claude reported an error: {envelope.get('result')}")
     if envelope.get("structured_output") is not None:
@@ -390,6 +400,25 @@ def run_codex(
     return text
 
 
+def _model_list(value: str) -> list[str]:
+    return [m.strip() for m in str(value or "").split(",") if m.strip()]
+
+
+def _with_refusal_fallback(runners: list[Runner]) -> Runner:
+    """Try *runners* in order, moving on only when one refuses the prompt."""
+
+    def run(prompt: str) -> str:
+        refusals = []
+        for runner in runners:
+            try:
+                return runner(prompt)
+            except RefusalError as exc:
+                refusals.append(str(exc))
+        raise RefusalError("; ".join(refusals))
+
+    return run
+
+
 def runner_for(source: str, cfg: typing.Any, model: str | None = None):
     """A prompt -> text function for *source*, using its configured model."""
     timeout = float(cfg.call_timeout)
@@ -398,8 +427,14 @@ def runner_for(source: str, cfg: typing.Any, model: str | None = None):
         m = model or cfg.model_pi
         return lambda prompt: run_pi(prompt, model=m, timeout=timeout, heap_mb=heap)
     if source == "claude":
-        m = model or cfg.model_claude
-        return lambda prompt: run_claude(prompt, model=m, timeout=timeout, heap_mb=heap)
+        fallbacks = _model_list(cfg.refusal_fallback_models_claude)
+        models = [model or cfg.model_claude, *fallbacks]
+        return _with_refusal_fallback(
+            [
+                functools.partial(run_claude, model=m, timeout=timeout, heap_mb=heap)
+                for m in dict.fromkeys(models)
+            ]
+        )
     if source == "codex":
         m = model or cfg.model_codex
         effort = cfg.codex_reasoning_effort

@@ -39,3 +39,10 @@ class TranscriptsConfig:
     # unsupported-item rate 0.030 -> 0.031; +1.35 items per chunk with the
     # same useful share (0.904 vs 0.898), so more memories, not better ones.
     failure_strategy_enabled: bool = False
+    # Comma-separated Claude models to retry a chunk with, in order, when the
+    # primary model refuses it (``stop_reason: "refusal"``, e.g. the real-time
+    # cyber safeguard on reverse-engineering work). Other failures are not
+    # retried. Default empty (off): unmeasured. Observed 2026-12-09 on one
+    # nnloader export: Haiku refused chunks 2 and 5, claude-opus-4-7 extracted
+    # 2 and refused 5, claude-opus-4-6 extracted 5.
+    refusal_fallback_models_claude: str = ""
