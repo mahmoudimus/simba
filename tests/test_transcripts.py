@@ -101,3 +101,21 @@ def test_cli_mark_extracted(tmp_path, monkeypatch) -> None:
     monkeypatch.setattr(tr, "default_transcripts_dir", lambda: tmp_path)
     assert m._cmd_transcript(["mark-extracted", "s1"]) == 0
     assert tr.find_pending("/p/simba", transcripts_dir=tmp_path) is None
+
+
+def test_find_pending_session_filter(tmp_path: pathlib.Path) -> None:
+    _meta(tmp_path, "mine", "/p/simba", tr.PENDING, "2026-01-01T00:00:00Z")
+    _meta(tmp_path, "other", "/p/simba", tr.PENDING, "2026-02-01T00:00:00Z")
+    got = tr.find_pending("/p/simba", session_id="mine", transcripts_dir=tmp_path)
+    assert got is not None and got["session_id"] == "mine"
+    assert tr.find_pending("/p/simba", session_id="x", transcripts_dir=tmp_path) is None
+    # Without the filter the newest export for the project still wins.
+    newest = tr.find_pending("/p/simba", transcripts_dir=tmp_path)
+    assert newest is not None and newest["session_id"] == "other"
+
+
+def test_mark_dispatched_hides_from_find_pending(tmp_path: pathlib.Path) -> None:
+    mp = _meta(tmp_path, "s", "/p/simba", tr.PENDING, "2026-01-01T00:00:00Z")
+    assert tr.mark_dispatched(mp)
+    assert json.loads(mp.read_text())["status"] == tr.DISPATCHED
+    assert tr.find_pending("/p/simba", transcripts_dir=tmp_path) is None

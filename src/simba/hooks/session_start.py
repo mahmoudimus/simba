@@ -269,19 +269,25 @@ def _lifecycle_nudges(cfg, cwd: pathlib.Path | None = None) -> str:
 
 
 def _check_pending_extraction(session_id: str, cwd: str = "") -> str:
-    """Return extraction instructions for THIS project's pending transcript.
+    """Return extraction instructions for THIS session's pending transcript.
 
-    Project-scoped (via ``transcripts.find_pending``) — never the global
-    ``latest.json``, which is overwritten by whichever session compacted last
-    across all projects, so it cross-wired sessions (a session in project A would
-    be told to extract project B's transcript, mis-attributing the memories).
+    Scoped to the project AND the session (via ``transcripts.find_pending``).
+    Project scope alone handed one session's export to every other session
+    started in the same directory, so a parallel, unrelated session dispatched
+    the extraction and received its report. Leftovers from other sessions are
+    left for ``simba transcript extract``.
+
+    Fires once: the export is marked ``extraction_dispatched`` as it is handed
+    out, so a resume or a later SessionStart does not repeat the directive.
     """
     import simba.transcripts as _transcripts
 
-    if not cwd:
+    if not cwd or not session_id:
         return ""
-    metadata = _transcripts.find_pending(cwd)
+    metadata = _transcripts.find_pending(cwd, session_id=session_id)
     if not metadata:
+        return ""
+    if not _transcripts.mark_dispatched(metadata["_metadata_path"]):
         return ""
 
     transcript_path = metadata.get("transcript_path", "")
@@ -350,10 +356,7 @@ def _read_compact_focus(
     (``transcripts_dir/session_id/metadata.json``) rather than scanning --
     PreCompact and this SessionStart(``source="compact"``) fire for the SAME
     session_id across one compaction boundary, so there's exactly one file to
-    look at (unlike ``_check_pending_extraction``'s cross-session
-    ``find_pending``, which is deliberately project-scoped since extraction
-    can be picked up by a later, different session). Fail-open: any I/O or
-    JSON error yields "" -- never raises.
+    look at. Fail-open: any I/O or JSON error yields "" -- never raises.
     """
     if not session_id:
         return ""

@@ -10,6 +10,11 @@ transcript).
 ``find_pending`` instead selects the newest transcript whose ``project_path``
 matches the *current* project and whose ``status`` is still ``pending_extraction``;
 ``mark_extracted`` flips that status so the same transcript isn't re-extracted.
+
+The SessionStart directive passes ``session_id`` as well: a session is only ever
+told to extract its OWN export. Project scope alone handed one session's
+transcript to every parallel session in the same directory (Claude, Codex or pi),
+and the resulting report landed in the wrong conversation.
 """
 
 from __future__ import annotations
@@ -20,6 +25,8 @@ import typing
 
 PENDING = "pending_extraction"
 EXTRACTED = "extracted"
+# The SessionStart hook handed the export to the model once; never offer it again.
+DISPATCHED = "extraction_dispatched"
 
 
 def default_transcripts_dir() -> pathlib.Path:
@@ -33,9 +40,14 @@ def _norm(p: str) -> str:
 
 
 def find_pending(
-    project_path: str, *, transcripts_dir: pathlib.Path | None = None
+    project_path: str,
+    *,
+    session_id: str | None = None,
+    transcripts_dir: pathlib.Path | None = None,
 ) -> dict[str, typing.Any] | None:
     """Newest ``pending_extraction`` transcript for ``project_path`` (or None).
+
+    With ``session_id``, only that session's own export qualifies.
 
     The returned dict carries an extra ``_metadata_path`` so the caller can flip
     its status after extracting.
@@ -52,6 +64,8 @@ def find_pending(
             continue
         if meta.get("status") != PENDING:
             continue
+        if session_id is not None and meta.get("session_id") != session_id:
+            continue
         meta["_metadata_path"] = str(meta_path)
         candidates.append(meta)
     if not candidates:
@@ -62,13 +76,22 @@ def find_pending(
 
 def mark_extracted(metadata_path: str | pathlib.Path) -> bool:
     """Set ``status=extracted`` in a transcript's metadata.json. False on failure."""
+    return _set_status(metadata_path, EXTRACTED)
+
+
+def mark_dispatched(metadata_path: str | pathlib.Path) -> bool:
+    """Set ``status=extraction_dispatched``. False on failure."""
+    return _set_status(metadata_path, DISPATCHED)
+
+
+def _set_status(metadata_path: str | pathlib.Path, status: str) -> bool:
     p = pathlib.Path(metadata_path)
     try:
         meta = json.loads(p.read_text())
     except (OSError, ValueError):
         return False
     meta.pop("_metadata_path", None)
-    meta["status"] = EXTRACTED
+    meta["status"] = status
     try:
         p.write_text(json.dumps(meta, indent=2))
     except OSError:
