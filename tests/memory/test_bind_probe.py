@@ -490,3 +490,60 @@ def test_hard_exit_seam_preserves_uvicorns_own_systemexit_code(
     server.main()
 
     assert exit_calls == [7]
+
+
+# ---------------------------------------------------------------------------
+# TIME_WAIT is not a holder (live 2026-12-09: watchdog self-restart died)
+# ---------------------------------------------------------------------------
+
+
+def _port_with_server_side_time_wait() -> int:
+    """An ephemeral port whose only trace is a server-side TIME_WAIT.
+
+    The server closes its end first (as a daemon exec'ing itself does to
+    every open connection), the listener is closed, and nothing is bound.
+    """
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(1)
+    port = srv.getsockname()[1]
+    client = socket.create_connection(("127.0.0.1", port))
+    conn, _addr = srv.accept()
+    conn.close()
+    client.recv(1)  # wait for the FIN so the server side reaches TIME_WAIT
+    client.close()
+    srv.close()
+    return port
+
+
+def test_probe_ignores_time_wait_left_by_previous_image() -> None:
+    port = _port_with_server_side_time_wait()
+
+    def _no_health(*_args: object, **_kwargs: object) -> bool:
+        raise AssertionError("a free port must not be treated as held")
+
+    # Returns (no SystemExit): uvicorn's SO_REUSEADDR bind will succeed.
+    server._bind_probe_or_exit("127.0.0.1", port, probe_health=_no_health)
+
+
+def test_grace_window_proceeds_once_holder_releases_port() -> None:
+    listener = _StubListener(respond="silent")
+    fake = _FakeClock()
+
+    def _sleep(seconds: float) -> None:
+        fake.sleep(seconds)
+        listener.close()  # the old holder finishes exiting
+
+    try:
+        server._bind_probe_or_exit(
+            "127.0.0.1",
+            listener.port,
+            grace_seconds=45.0,
+            probe_health=lambda *_a, **_k: False,
+            sleep=_sleep,
+            clock=fake.clock,
+        )
+    finally:
+        listener.close()
+    assert len(fake.sleep_calls) == 1

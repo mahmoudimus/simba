@@ -587,6 +587,19 @@ def _probe_health(host: str, port: int, *, timeout: float) -> bool:
     return True
 
 
+def _port_bindable(host: str, port: int) -> bool:
+    """True when uvicorn's own bind (``SO_REUSEADDR``) would succeed now."""
+    probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        probe.bind((host, port))
+    except OSError:
+        return False
+    finally:
+        probe.close()
+    return True
+
+
 def _bind_probe_or_exit(
     host: str,
     port: int,
@@ -598,12 +611,14 @@ def _bind_probe_or_exit(
 ) -> None:
     """Cheap exclusive bind probe. Exits the process if the port is taken.
 
-    A plain ``bind()`` --- deliberately WITHOUT ``SO_REUSEADDR`` --- is the
-    cheapest possible occupancy check: it raises ``OSError`` (EADDRINUSE)
-    if, and only if, something else is already bound to ``(host, port)``,
-    regardless of what socket options THAT occupant set. (``SO_REUSEADDR``
-    lets a new bind reclaim an address stuck in TIME_WAIT; it does not let
-    two sockets both actively occupy the same port.) The probe socket is
+    A ``bind()`` with ``SO_REUSEADDR`` --- the same option uvicorn binds
+    with --- is the cheapest occupancy check: it fails (EADDRINUSE) only
+    when a live socket holds ``(host, port)``. Without ``SO_REUSEADDR``,
+    macOS also refuses the bind while the port's closed connections sit in
+    TIME_WAIT, which every busy daemon leaves behind when it exec's itself:
+    live 2026-12-09, the RSS watchdog's self-restart under a bulk
+    ``/store`` load found the port "held", waited out the grace window and
+    exited, leaving no daemon. The probe socket is
     closed immediately either way, so uvicorn's own bind moments later (deep
     inside ``_run_server``) remains the sole real, authoritative attempt.
 
@@ -635,13 +650,7 @@ def _bind_probe_or_exit(
     thread has started, so there is nothing that could keep the
     interpreter alive after a normal SystemExit.
     """
-    probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    try:
-        probe.bind((host, port))
-    except OSError:
-        probe.close()
-    else:
-        probe.close()
+    if _port_bindable(host, port):
         return
 
     if grace_seconds > 0:
@@ -663,6 +672,9 @@ def _bind_probe_or_exit(
                 sys.stdout.flush()
                 sys.stderr.flush()
                 sys.exit(0)
+            if _port_bindable(host, port):
+                # The holder let go (e.g. an old image finished exiting).
+                return
             remaining = deadline - clock()
             if remaining <= 0:
                 break
