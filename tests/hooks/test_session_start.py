@@ -366,3 +366,44 @@ class TestSessionStartHook:
         ctx = result["hookSpecificOutput"]["additionalContext"]
         assert "learning-extraction-required" not in ctx
         assert "/tmp/b.md" not in ctx  # never another project's transcript
+
+    def _ctx(self, tmp_path, session_id, cwd):
+        with (
+            unittest.mock.patch(
+                "simba.hooks.session_start._check_health", return_value=None
+            ),
+            unittest.mock.patch("pathlib.Path.home", return_value=tmp_path),
+        ):
+            result = json.loads(
+                simba.hooks.session_start.main({"session_id": session_id, "cwd": cwd})
+            )
+        return result["hookSpecificOutput"]["additionalContext"]
+
+    def test_pending_extraction_is_session_scoped(self, tmp_path):
+        # A parallel session in the SAME directory must not be handed another
+        # session's export: the subagent's report would land in the wrong
+        # conversation. The export stays pending for `simba transcript extract`.
+        proj = str(tmp_path / "proj")
+        self._write_meta(tmp_path, "sess-other", proj, "/tmp/other.md")
+
+        ctx = self._ctx(tmp_path, "sess-mine", proj)
+
+        assert "learning-extraction-required" not in ctx
+        assert "/tmp/other.md" not in ctx
+        meta_path = tmp_path / ".claude" / "transcripts" / "sess-other"
+        meta_path = meta_path / "metadata.json"
+        assert json.loads(meta_path.read_text())["status"] == "pending_extraction"
+
+    def test_pending_extraction_fires_once(self, tmp_path):
+        # The directive is handed out once; a resume of the same session must
+        # not repeat it.
+        proj = str(tmp_path / "proj")
+        self._write_meta(tmp_path, "sess-A", proj, "/tmp/a.md")
+
+        first = self._ctx(tmp_path, "sess-A", proj)
+        second = self._ctx(tmp_path, "sess-A", proj)
+
+        assert "learning-extraction-required" in first
+        assert "learning-extraction-required" not in second
+        meta_path = tmp_path / ".claude" / "transcripts" / "sess-A" / "metadata.json"
+        assert json.loads(meta_path.read_text())["status"] == "extraction_dispatched"
