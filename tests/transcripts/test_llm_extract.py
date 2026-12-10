@@ -289,8 +289,11 @@ def test_list_pending_includes_queued_and_skips_extracted(
 
 
 class _Capture:
-    def __init__(self, stdout: str = "", returncode: int = 0, out_file=None):
+    def __init__(
+        self, stdout: str = "", returncode: int = 0, out_file=None, stderr: str = ""
+    ):
         self.stdout, self.returncode, self.out_file = stdout, returncode, out_file
+        self.stderr = stderr
         self.cmd: list[str] = []
         self.kwargs: dict = {}
 
@@ -298,7 +301,9 @@ class _Capture:
         self.cmd, self.kwargs = cmd, kwargs
         if self.out_file is not None:
             pathlib.Path(cmd[cmd.index("-o") + 1]).write_text(self.out_file)
-        return subprocess.CompletedProcess(cmd, self.returncode, self.stdout, "")
+        return subprocess.CompletedProcess(
+            cmd, self.returncode, self.stdout, self.stderr
+        )
 
 
 def _tail(cmd: list[str]) -> list[str]:
@@ -363,59 +368,152 @@ def test_claude_runner_other_failures_are_not_refusals(monkeypatch) -> None:
     assert not isinstance(info.value, le.RefusalError)
 
 
-def _fallback_cfg(models: str):
-    return dataclasses.replace(le._cfg(), refusal_fallback_models_claude=models)
+def _fallback_cfg(source: str, models: str):
+    return dataclasses.replace(
+        le._cfg(), **{f"refusal_fallback_models_{source}": models}
+    )
 
 
-def test_claude_refusal_falls_back_through_models_in_order(monkeypatch) -> None:
+_RUNNER_NAME = {"pi": "run_pi", "claude": "run_claude", "codex": "run_codex"}
+_FALLBACKS = {
+    "pi": ("deepseek/deepseek-flash", "deepseek/deepseek-pro", "qwen/qwen-max"),
+    "claude": ("claude-haiku-5-5", "claude-opus-4-7", "claude-opus-4-6"),
+    "codex": ("gpt-6-luna", "gpt-6", "gpt-5.6"),
+}
+
+
+@pytest.mark.parametrize("source", le.SOURCES)
+def test_refusal_falls_back_through_models_in_order(monkeypatch, source) -> None:
+    primary, second, last = _FALLBACKS[source]
     tried = []
 
     def fake(prompt, *, model, **_kw):
         tried.append(model)
-        if model != "claude-opus-4-6":
+        if model != last:
             raise le.RefusalError(f"{model} refused")
         return "OK"
 
-    monkeypatch.setattr(le, "run_claude", fake)
-    cfg = _fallback_cfg("claude-opus-4-7, claude-opus-4-6")
-    assert le.runner_for("claude", cfg)("PROMPT") == "OK"
-    assert tried == ["claude-haiku-5-5", "claude-opus-4-7", "claude-opus-4-6"]
+    monkeypatch.setattr(le, _RUNNER_NAME[source], fake)
+    cfg = _fallback_cfg(source, f"{second}, {last}")
+    assert le.runner_for(source, cfg)("PROMPT") == "OK"
+    assert tried == [primary, second, last]
 
 
-def test_claude_fallback_is_only_for_refusals(monkeypatch) -> None:
+@pytest.mark.parametrize("source", le.SOURCES)
+def test_fallback_is_only_for_refusals(monkeypatch, source) -> None:
+    primary, _second, last = _FALLBACKS[source]
     tried = []
 
     def fake(prompt, *, model, **_kw):
         tried.append(model)
         raise le.ExtractionError("timeout")
 
-    monkeypatch.setattr(le, "run_claude", fake)
+    monkeypatch.setattr(le, _RUNNER_NAME[source], fake)
     with pytest.raises(le.ExtractionError, match="timeout"):
-        le.runner_for("claude", _fallback_cfg("claude-opus-4-6"))("PROMPT")
-    assert tried == ["claude-haiku-5-5"]
+        le.runner_for(source, _fallback_cfg(source, last))("PROMPT")
+    assert tried == [primary]
 
 
-def test_claude_all_refuse_raises_refusal(monkeypatch) -> None:
+@pytest.mark.parametrize("source", le.SOURCES)
+def test_all_refuse_raises_refusal(monkeypatch, source) -> None:
+    last = _FALLBACKS[source][2]
+
     def fake(prompt, *, model, **_kw):
         raise le.RefusalError(f"{model} refused")
 
-    monkeypatch.setattr(le, "run_claude", fake)
-    with pytest.raises(le.RefusalError, match="claude-opus-4-6 refused"):
-        le.runner_for("claude", _fallback_cfg("claude-opus-4-6"))("PROMPT")
+    monkeypatch.setattr(le, _RUNNER_NAME[source], fake)
+    with pytest.raises(le.RefusalError, match=f"{last} refused"):
+        le.runner_for(source, _fallback_cfg(source, last))("PROMPT")
 
 
-def test_claude_fallback_off_by_default(monkeypatch) -> None:
+@pytest.mark.parametrize("source", le.SOURCES)
+def test_fallback_off_by_default(monkeypatch, source) -> None:
     tried = []
 
     def fake(prompt, *, model, **_kw):
         tried.append(model)
         raise le.RefusalError("refused")
 
-    monkeypatch.setattr(le, "run_claude", fake)
-    assert le._cfg().refusal_fallback_models_claude == ""
+    monkeypatch.setattr(le, _RUNNER_NAME[source], fake)
+    assert getattr(le._cfg(), f"refusal_fallback_models_{source}") == ""
     with pytest.raises(le.RefusalError):
-        le.runner_for("claude", le._cfg())("PROMPT")
-    assert tried == ["claude-haiku-5-5"]
+        le.runner_for(source, le._cfg())("PROMPT")
+    assert tried == [_FALLBACKS[source][0]]
+
+
+def test_fallback_lists_are_per_host(monkeypatch) -> None:
+    # A fallback configured for one host never reaches another host's CLI.
+    tried = []
+
+    def fake(prompt, *, model, **_kw):
+        tried.append(model)
+        raise le.RefusalError("refused")
+
+    monkeypatch.setattr(le, "run_pi", fake)
+    with pytest.raises(le.RefusalError):
+        le.runner_for("pi", _fallback_cfg("claude", "claude-opus-4-6"))("PROMPT")
+    assert tried == ["deepseek/deepseek-flash"]
+
+
+@pytest.mark.parametrize(
+    "stderr",
+    [
+        "The model refused to complete the request\n",
+        "Provider finish_reason: content_filter\n",
+    ],
+)
+def test_pi_runner_raises_refusal(monkeypatch, stderr) -> None:
+    # Messages pi-ai sets as a refused stop's errorMessage; pi -p prints it
+    # to stderr and exits 1.
+    monkeypatch.setattr(le.subprocess, "run", _Capture(returncode=1, stderr=stderr))
+    with pytest.raises(le.RefusalError):
+        le.run_pi("PROMPT", model="deepseek/deepseek-flash")
+
+
+def test_pi_runner_other_failures_are_not_refusals(monkeypatch) -> None:
+    cap = _Capture(returncode=1, stderr="401 Unauthorized\n")
+    monkeypatch.setattr(le.subprocess, "run", cap)
+    with pytest.raises(le.ExtractionError) as info:
+        le.run_pi("PROMPT", model="deepseek/deepseek-flash")
+    assert not isinstance(info.value, le.RefusalError)
+
+
+_CODEX_CYBER = (
+    "This content was flagged for possible cybersecurity risk. If this seems"
+    " wrong, try rephrasing your request."
+)
+
+
+def _codex_events(*events) -> str:
+    return "\n".join(json.dumps(e) for e in events) + "\n"
+
+
+def test_codex_runner_raises_refusal_on_policy_stop(monkeypatch) -> None:
+    # turn.failed shape from `codex exec --json`; message text from a real
+    # cyber_policy stop in a local rollout (2026-11-02).
+    events = _codex_events(
+        {"type": "turn.started"},
+        {"type": "error", "message": _CODEX_CYBER},
+        {"type": "turn.failed", "error": {"message": _CODEX_CYBER}},
+    )
+    monkeypatch.setattr(le.subprocess, "run", _Capture(stdout=events, returncode=1))
+    with pytest.raises(le.RefusalError, match="cybersecurity"):
+        le.run_codex("PROMPT", model="gpt-6-luna")
+
+
+def test_codex_refusal_text_in_model_output_is_not_a_refusal(monkeypatch) -> None:
+    # Transcript text quoted back by the model must not read as a stop.
+    events = _codex_events(
+        {
+            "type": "item.completed",
+            "item": {"type": "agent_message", "text": _CODEX_CYBER},
+        },
+        {"type": "turn.failed", "error": {"message": "stream disconnected"}},
+    )
+    monkeypatch.setattr(le.subprocess, "run", _Capture(stdout=events, returncode=1))
+    with pytest.raises(le.ExtractionError, match="stream disconnected") as info:
+        le.run_codex("PROMPT", model="gpt-6-luna")
+    assert not isinstance(info.value, le.RefusalError)
 
 
 def test_codex_runner_uses_read_only_sandbox_and_schema(monkeypatch) -> None:
@@ -428,6 +526,7 @@ def test_codex_runner_uses_read_only_sandbox_and_schema(monkeypatch) -> None:
     assert "--ignore-user-config" in cmd and "--ephemeral" in cmd
     assert cmd[cmd.index("--sandbox") + 1] == "read-only"
     assert "model_reasoning_effort=max" in cmd
+    assert "--json" in cmd
     assert cmd[cmd.index("-m") + 1] == "gpt-5.6-luna"
 
 

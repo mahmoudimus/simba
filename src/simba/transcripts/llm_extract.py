@@ -93,6 +93,20 @@ class RefusalError(ExtractionError):
     """The model declined the chunk (a safeguard refusal), not a crash."""
 
 
+# How each CLI reports a refusal. claude: the result envelope's
+# ``stop_reason: "refusal"`` (checked in run_claude). pi (pi-ai): the stop's
+# errorMessage, Anthropic default and OpenAI-compatible ``content_filter``.
+# codex: the turn error message, seen in local rollouts with
+# ``codex_error_info: "cyber_policy"`` ("This content was flagged for possible
+# cybersecurity risk...") and the binary's biological-risk counterpart.
+_PI_REFUSAL_MARKERS = (
+    "The model refused to complete the request",
+    "Provider finish_reason: content_filter",
+    "safeguards flagged",
+)
+_CODEX_REFUSAL_MARKERS = ("flagged for possible",)
+
+
 @dataclasses.dataclass(frozen=True)
 class Learning:
     type: str
@@ -335,6 +349,11 @@ def run_pi(prompt: str, *, model: str, timeout: float = 900.0, heap_mb=1024) -> 
             cmd, stdin=None, cwd=tmp, env=_child_env(heap_mb), timeout=timeout
         )
     if proc.returncode != 0:
+        # pi prints the stop's errorMessage as the last stderr line; it never
+        # echoes the prompt there (the prompt is an attached file).
+        last = (proc.stderr or "").strip().splitlines()[-1:] or [""]
+        if any(marker in last[0] for marker in _PI_REFUSAL_MARKERS):
+            raise RefusalError(f"{model} refused: {last[0][:300]}")
         raise ExtractionError(f"pi exited {proc.returncode}: {proc.stderr[-500:]}")
     return proc.stdout
 
@@ -388,16 +407,48 @@ def run_codex(
             "codex", "exec", "--ignore-user-config", "--ignore-rules",
             "-m", model, "-c", f"model_reasoning_effort={effort}",
             "--sandbox", "read-only", "--skip-git-repo-check", "--ephemeral",
-            "--output-schema", str(schema), "-o", str(out), "-C", tmp, "-",
+            "--json", "--output-schema", str(schema), "-o", str(out), "-C", tmp, "-",
         ]  # fmt: skip
         proc = _run_cli(cmd, stdin=prompt, cwd=tmp, env=_child_env(), timeout=timeout)
         text = out.read_text() if out.exists() else ""
+    failure = _codex_failure(proc.stdout)
+    if failure and _is_codex_refusal(failure):
+        raise RefusalError(f"{model} refused: {failure[:300]}")
     if proc.returncode != 0 or not text:
+        if failure:
+            raise ExtractionError(f"codex exited {proc.returncode}: {failure[:500]}")
         tail = "\n".join(
             line for line in proc.stderr.splitlines() if "rmcp::" not in line
         )[-500:]
         raise ExtractionError(f"codex exited {proc.returncode}: {tail}")
     return text
+
+
+def _codex_failure(events: str) -> str:
+    """The last ``turn.failed``/``error`` message in ``codex exec --json`` output.
+
+    Only those event types are read: agent messages and reasoning items carry
+    transcript-derived text that may itself mention a refusal.
+    """
+    message = ""
+    for line in (events or "").splitlines():
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(event, dict):
+            continue
+        if event.get("type") == "turn.failed":
+            error = event.get("error")
+            if isinstance(error, dict):
+                message = str(error.get("message") or message)
+        elif event.get("type") == "error":
+            message = str(event.get("message") or message)
+    return message
+
+
+def _is_codex_refusal(message: str) -> bool:
+    return any(marker in message for marker in _CODEX_REFUSAL_MARKERS)
 
 
 def _model_list(value: str) -> list[str]:
@@ -419,27 +470,31 @@ def _with_refusal_fallback(runners: list[Runner]) -> Runner:
     return run
 
 
-def runner_for(source: str, cfg: typing.Any, model: str | None = None):
-    """A prompt -> text function for *source*, using its configured model."""
+def _runner(source: str, cfg: typing.Any, model: str) -> Runner:
     timeout = float(cfg.call_timeout)
     heap = int(cfg.node_max_old_space_mb)
     if source == "pi":
-        m = model or cfg.model_pi
-        return lambda prompt: run_pi(prompt, model=m, timeout=timeout, heap_mb=heap)
+        return functools.partial(run_pi, model=model, timeout=timeout, heap_mb=heap)
     if source == "claude":
-        fallbacks = _model_list(cfg.refusal_fallback_models_claude)
-        models = [model or cfg.model_claude, *fallbacks]
-        return _with_refusal_fallback(
-            [
-                functools.partial(run_claude, model=m, timeout=timeout, heap_mb=heap)
-                for m in dict.fromkeys(models)
-            ]
-        )
-    if source == "codex":
-        m = model or cfg.model_codex
-        effort = cfg.codex_reasoning_effort
-        return lambda prompt: run_codex(prompt, model=m, effort=effort, timeout=timeout)
-    raise ExtractionError(f"no extraction runner for source {source!r}")
+        return functools.partial(run_claude, model=model, timeout=timeout, heap_mb=heap)
+    effort = cfg.codex_reasoning_effort
+    return functools.partial(run_codex, model=model, effort=effort, timeout=timeout)
+
+
+def runner_for(source: str, cfg: typing.Any, model: str | None = None):
+    """A prompt -> text function for *source*, using its configured model.
+
+    When ``refusal_fallback_models_<source>`` lists models, a chunk the primary
+    model refuses is retried with each of them in order, on the same host's CLI.
+    """
+    if source not in SOURCES:
+        raise ExtractionError(f"no extraction runner for source {source!r}")
+    primary = model or getattr(cfg, f"model_{source}")
+    fallbacks = _model_list(getattr(cfg, f"refusal_fallback_models_{source}", ""))
+    models = list(dict.fromkeys([primary, *fallbacks]))
+    if len(models) == 1:
+        return _runner(source, cfg, primary)
+    return _with_refusal_fallback([_runner(source, cfg, m) for m in models])
 
 
 # ---------------------------------------------------------------------------
