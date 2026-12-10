@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import pathlib
 import subprocess
@@ -156,6 +157,80 @@ def test_extract_stores_and_marks_extracted(tmp_path: pathlib.Path) -> None:
     assert _status(meta) == _tr.EXTRACTED
 
 
+def test_unparsable_reply_is_retried_once(tmp_path: pathlib.Path) -> None:
+    meta = _export(tmp_path, "s1")
+    replies = iter(["I could not find anything.", _reply(GOOD)])
+    calls = []
+
+    def runner(prompt: str) -> str:
+        calls.append(prompt)
+        return next(replies)
+
+    result = le.extract(
+        meta, runner=runner, storer=lambda learning: "stored", maxlen=200
+    )
+    assert len(calls) == 2 and calls[0] == calls[1]
+    assert result["status"] == "extracted" and result["stored"] == 1
+    assert not list((tmp_path / "s1").glob("extract_failed_chunk*.txt"))
+
+
+def test_unparsable_reply_after_retries_is_saved_and_stays_pending(
+    tmp_path: pathlib.Path,
+) -> None:
+    meta = _export(tmp_path, "s1")
+    calls = []
+
+    def runner(prompt: str) -> str:
+        calls.append(prompt)
+        return f"no json, reply {len(calls)}"
+
+    result = le.extract(
+        meta, runner=runner, storer=lambda learning: "stored", maxlen=200
+    )
+    assert len(calls) == 2
+    assert result["status"] == "errors"
+    saved = tmp_path / "s1" / "extract_failed_chunk0.txt"
+    assert saved.read_text() == "no json, reply 2"
+    assert str(saved) in result["errors"][0]
+    assert "after 2 attempts" in result["errors"][0]
+    assert _status(meta) == _tr.PENDING
+
+
+def test_other_failures_are_not_parse_retried(tmp_path: pathlib.Path) -> None:
+    calls = []
+
+    def runner(prompt: str) -> str:
+        calls.append(prompt)
+        raise le.ExtractionError("timeout")
+
+    result = le.extract_chunks(
+        ["<user>hi</user>"],
+        runner=runner,
+        storer=None,
+        maxlen=200,
+        project_path="/p",
+        parse_retries=3,
+    )
+    assert len(calls) == 1 and result["errors"] == ["timeout"]
+
+
+def test_parse_retries_zero_asks_once() -> None:
+    calls = []
+    result = le.extract_chunks(
+        ["<user>hi</user>"],
+        runner=lambda p: calls.append(p) or "nope",
+        storer=None,
+        maxlen=200,
+        project_path="/p",
+        parse_retries=0,
+    )
+    assert len(calls) == 1 and "after 1 attempts" in result["errors"][0]
+
+
+def test_parse_retries_default_is_one() -> None:
+    assert le._cfg().parse_retries == 1
+
+
 def test_failed_chunk_keeps_transcript_pending(tmp_path: pathlib.Path) -> None:
     meta = _export(tmp_path, "s2")
 
@@ -288,8 +363,11 @@ def test_list_pending_includes_queued_and_skips_extracted(
 
 
 class _Capture:
-    def __init__(self, stdout: str = "", returncode: int = 0, out_file=None):
+    def __init__(
+        self, stdout: str = "", returncode: int = 0, out_file=None, stderr: str = ""
+    ):
         self.stdout, self.returncode, self.out_file = stdout, returncode, out_file
+        self.stderr = stderr
         self.cmd: list[str] = []
         self.kwargs: dict = {}
 
@@ -297,7 +375,9 @@ class _Capture:
         self.cmd, self.kwargs = cmd, kwargs
         if self.out_file is not None:
             pathlib.Path(cmd[cmd.index("-o") + 1]).write_text(self.out_file)
-        return subprocess.CompletedProcess(cmd, self.returncode, self.stdout, "")
+        return subprocess.CompletedProcess(
+            cmd, self.returncode, self.stdout, self.stderr
+        )
 
 
 def _tail(cmd: list[str]) -> list[str]:
@@ -337,6 +417,179 @@ def test_claude_runner_reports_errors(monkeypatch) -> None:
         le.run_claude("PROMPT", model="claude-haiku-5-5")
 
 
+_REFUSAL = {
+    "type": "result",
+    "is_error": True,
+    "stop_reason": "refusal",
+    "safety_stops": 2,
+    "result": "API Error: safeguards flagged this message. Details: `[cyber]`",
+}
+
+
+def test_claude_runner_raises_refusal_on_safeguard_stop(monkeypatch) -> None:
+    # Shape captured from a real `claude -p` refusal (exit 1, 2026-12-09).
+    cap = _Capture(stdout=json.dumps(_REFUSAL), returncode=1)
+    monkeypatch.setattr(le.subprocess, "run", cap)
+    with pytest.raises(le.RefusalError, match=r"\[cyber\]"):
+        le.run_claude("PROMPT", model="claude-haiku-5-5")
+
+
+def test_claude_runner_other_failures_are_not_refusals(monkeypatch) -> None:
+    cap = _Capture(stdout="boom", returncode=1)
+    monkeypatch.setattr(le.subprocess, "run", cap)
+    with pytest.raises(le.ExtractionError) as info:
+        le.run_claude("PROMPT", model="claude-haiku-5-5")
+    assert not isinstance(info.value, le.RefusalError)
+
+
+def _fallback_cfg(source: str, models: str):
+    return dataclasses.replace(
+        le._cfg(), **{f"refusal_fallback_models_{source}": models}
+    )
+
+
+_RUNNER_NAME = {"pi": "run_pi", "claude": "run_claude", "codex": "run_codex"}
+_FALLBACKS = {
+    "pi": ("deepseek/deepseek-flash", "deepseek/deepseek-pro", "qwen/qwen-max"),
+    "claude": ("claude-haiku-5-5", "claude-opus-4-7", "claude-opus-4-6"),
+    "codex": ("gpt-6-luna", "gpt-6", "gpt-5.6"),
+}
+
+
+@pytest.mark.parametrize("source", le.SOURCES)
+def test_refusal_falls_back_through_models_in_order(monkeypatch, source) -> None:
+    primary, second, last = _FALLBACKS[source]
+    tried = []
+
+    def fake(prompt, *, model, **_kw):
+        tried.append(model)
+        if model != last:
+            raise le.RefusalError(f"{model} refused")
+        return "OK"
+
+    monkeypatch.setattr(le, _RUNNER_NAME[source], fake)
+    cfg = _fallback_cfg(source, f"{second}, {last}")
+    assert le.runner_for(source, cfg)("PROMPT") == "OK"
+    assert tried == [primary, second, last]
+
+
+@pytest.mark.parametrize("source", le.SOURCES)
+def test_fallback_is_only_for_refusals(monkeypatch, source) -> None:
+    primary, _second, last = _FALLBACKS[source]
+    tried = []
+
+    def fake(prompt, *, model, **_kw):
+        tried.append(model)
+        raise le.ExtractionError("timeout")
+
+    monkeypatch.setattr(le, _RUNNER_NAME[source], fake)
+    with pytest.raises(le.ExtractionError, match="timeout"):
+        le.runner_for(source, _fallback_cfg(source, last))("PROMPT")
+    assert tried == [primary]
+
+
+@pytest.mark.parametrize("source", le.SOURCES)
+def test_all_refuse_raises_refusal(monkeypatch, source) -> None:
+    last = _FALLBACKS[source][2]
+
+    def fake(prompt, *, model, **_kw):
+        raise le.RefusalError(f"{model} refused")
+
+    monkeypatch.setattr(le, _RUNNER_NAME[source], fake)
+    with pytest.raises(le.RefusalError, match=f"{last} refused"):
+        le.runner_for(source, _fallback_cfg(source, last))("PROMPT")
+
+
+@pytest.mark.parametrize("source", le.SOURCES)
+def test_fallback_off_by_default(monkeypatch, source) -> None:
+    tried = []
+
+    def fake(prompt, *, model, **_kw):
+        tried.append(model)
+        raise le.RefusalError("refused")
+
+    monkeypatch.setattr(le, _RUNNER_NAME[source], fake)
+    assert getattr(le._cfg(), f"refusal_fallback_models_{source}") == ""
+    with pytest.raises(le.RefusalError):
+        le.runner_for(source, le._cfg())("PROMPT")
+    assert tried == [_FALLBACKS[source][0]]
+
+
+def test_fallback_lists_are_per_host(monkeypatch) -> None:
+    # A fallback configured for one host never reaches another host's CLI.
+    tried = []
+
+    def fake(prompt, *, model, **_kw):
+        tried.append(model)
+        raise le.RefusalError("refused")
+
+    monkeypatch.setattr(le, "run_pi", fake)
+    with pytest.raises(le.RefusalError):
+        le.runner_for("pi", _fallback_cfg("claude", "claude-opus-4-6"))("PROMPT")
+    assert tried == ["deepseek/deepseek-flash"]
+
+
+@pytest.mark.parametrize(
+    "stderr",
+    [
+        "The model refused to complete the request\n",
+        "Provider finish_reason: content_filter\n",
+    ],
+)
+def test_pi_runner_raises_refusal(monkeypatch, stderr) -> None:
+    # Messages pi-ai sets as a refused stop's errorMessage; pi -p prints it
+    # to stderr and exits 1.
+    monkeypatch.setattr(le.subprocess, "run", _Capture(returncode=1, stderr=stderr))
+    with pytest.raises(le.RefusalError):
+        le.run_pi("PROMPT", model="deepseek/deepseek-flash")
+
+
+def test_pi_runner_other_failures_are_not_refusals(monkeypatch) -> None:
+    cap = _Capture(returncode=1, stderr="401 Unauthorized\n")
+    monkeypatch.setattr(le.subprocess, "run", cap)
+    with pytest.raises(le.ExtractionError) as info:
+        le.run_pi("PROMPT", model="deepseek/deepseek-flash")
+    assert not isinstance(info.value, le.RefusalError)
+
+
+_CODEX_CYBER = (
+    "This content was flagged for possible cybersecurity risk. If this seems"
+    " wrong, try rephrasing your request."
+)
+
+
+def _codex_events(*events) -> str:
+    return "\n".join(json.dumps(e) for e in events) + "\n"
+
+
+def test_codex_runner_raises_refusal_on_policy_stop(monkeypatch) -> None:
+    # turn.failed shape from `codex exec --json`; message text from a real
+    # cyber_policy stop in a local rollout (2026-11-02).
+    events = _codex_events(
+        {"type": "turn.started"},
+        {"type": "error", "message": _CODEX_CYBER},
+        {"type": "turn.failed", "error": {"message": _CODEX_CYBER}},
+    )
+    monkeypatch.setattr(le.subprocess, "run", _Capture(stdout=events, returncode=1))
+    with pytest.raises(le.RefusalError, match="cybersecurity"):
+        le.run_codex("PROMPT", model="gpt-6-luna")
+
+
+def test_codex_refusal_text_in_model_output_is_not_a_refusal(monkeypatch) -> None:
+    # Transcript text quoted back by the model must not read as a stop.
+    events = _codex_events(
+        {
+            "type": "item.completed",
+            "item": {"type": "agent_message", "text": _CODEX_CYBER},
+        },
+        {"type": "turn.failed", "error": {"message": "stream disconnected"}},
+    )
+    monkeypatch.setattr(le.subprocess, "run", _Capture(stdout=events, returncode=1))
+    with pytest.raises(le.ExtractionError, match="stream disconnected") as info:
+        le.run_codex("PROMPT", model="gpt-6-luna")
+    assert not isinstance(info.value, le.RefusalError)
+
+
 def test_codex_runner_uses_read_only_sandbox_and_schema(monkeypatch) -> None:
     cap = _Capture(out_file=_reply(GOOD))
     monkeypatch.setattr(le.subprocess, "run", cap)
@@ -347,6 +600,7 @@ def test_codex_runner_uses_read_only_sandbox_and_schema(monkeypatch) -> None:
     assert "--ignore-user-config" in cmd and "--ephemeral" in cmd
     assert cmd[cmd.index("--sandbox") + 1] == "read-only"
     assert "model_reasoning_effort=max" in cmd
+    assert "--json" in cmd
     assert cmd[cmd.index("-m") + 1] == "gpt-5.6-luna"
 
 

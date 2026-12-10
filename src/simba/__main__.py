@@ -5623,6 +5623,7 @@ def _cmd_transcript_extract(args: list[str]) -> int:
                     storer=storer,
                     maxlen=maxlen,
                     project_path=info["cwd"],
+                    failed_output_dir=_llm.state_dir() / "failed" / conversation_id,
                 )
             except Exception as exc:  # keep draining the queue
                 result = {"status": "errors", "errors": [repr(exc)]}

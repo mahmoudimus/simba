@@ -30,6 +30,7 @@ import concurrent.futures
 import contextlib
 import dataclasses
 import fcntl
+import functools
 import io
 import json
 import os
@@ -86,6 +87,32 @@ LEARNINGS_SCHEMA: dict[str, typing.Any] = {
 
 class ExtractionError(RuntimeError):
     """A model run failed; the transcript stays pending."""
+
+
+class RefusalError(ExtractionError):
+    """The model declined the chunk (a safeguard refusal), not a crash."""
+
+
+class UnparsableOutputError(ExtractionError):
+    """The model answered, but no learnings JSON could be found in the reply."""
+
+    def __init__(self, message: str, output: str) -> None:
+        super().__init__(message)
+        self.output = output
+
+
+# How each CLI reports a refusal. claude: the result envelope's
+# ``stop_reason: "refusal"`` (checked in run_claude). pi (pi-ai): the stop's
+# errorMessage, Anthropic default and OpenAI-compatible ``content_filter``.
+# codex: the turn error message, seen in local rollouts with
+# ``codex_error_info: "cyber_policy"`` ("This content was flagged for possible
+# cybersecurity risk...") and the binary's biological-risk counterpart.
+_PI_REFUSAL_MARKERS = (
+    "The model refused to complete the request",
+    "Provider finish_reason: content_filter",
+    "safeguards flagged",
+)
+_CODEX_REFUSAL_MARKERS = ("flagged for possible",)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -257,7 +284,7 @@ def parse_learnings(text: str, maxlen: int) -> tuple[list[Learning], int]:
     if isinstance(items, dict):
         items = items.get("learnings")
     if not isinstance(items, list):
-        raise ExtractionError("model output has no learnings JSON")
+        raise UnparsableOutputError("model output has no learnings JSON", text)
     learnings: list[Learning] = []
     rejected = 0
     for item in items:
@@ -330,6 +357,11 @@ def run_pi(prompt: str, *, model: str, timeout: float = 900.0, heap_mb=1024) -> 
             cmd, stdin=None, cwd=tmp, env=_child_env(heap_mb), timeout=timeout
         )
     if proc.returncode != 0:
+        # pi prints the stop's errorMessage as the last stderr line; it never
+        # echoes the prompt there (the prompt is an attached file).
+        last = (proc.stderr or "").strip().splitlines()[-1:] or [""]
+        if any(marker in last[0] for marker in _PI_REFUSAL_MARKERS):
+            raise RefusalError(f"{model} refused: {last[0][:300]}")
         raise ExtractionError(f"pi exited {proc.returncode}: {proc.stderr[-500:]}")
     return proc.stdout
 
@@ -346,14 +378,19 @@ def run_claude(prompt: str, *, model: str, timeout: float = 900.0, heap_mb=1024)
         proc = _run_cli(
             cmd, stdin=prompt, cwd=tmp, env=_child_env(heap_mb), timeout=timeout
         )
+    try:
+        envelope = json.loads(proc.stdout)
+    except ValueError:
+        envelope = None
+    # A refusal exits 1 with a result envelope whose stop_reason says so.
+    if isinstance(envelope, dict) and envelope.get("stop_reason") == "refusal":
+        raise RefusalError(f"{model} refused: {str(envelope.get('result'))[:300]}")
     if proc.returncode != 0:
         raise ExtractionError(
             f"claude exited {proc.returncode}: {(proc.stderr or proc.stdout)[-500:]}"
         )
-    try:
-        envelope = json.loads(proc.stdout)
-    except ValueError as exc:
-        raise ExtractionError(f"claude output is not JSON: {exc}") from exc
+    if not isinstance(envelope, dict):
+        raise ExtractionError("claude output is not a JSON object")
     if envelope.get("is_error"):
         raise ExtractionError(f"claude reported an error: {envelope.get('result')}")
     if envelope.get("structured_output") is not None:
@@ -378,11 +415,16 @@ def run_codex(
             "codex", "exec", "--ignore-user-config", "--ignore-rules",
             "-m", model, "-c", f"model_reasoning_effort={effort}",
             "--sandbox", "read-only", "--skip-git-repo-check", "--ephemeral",
-            "--output-schema", str(schema), "-o", str(out), "-C", tmp, "-",
+            "--json", "--output-schema", str(schema), "-o", str(out), "-C", tmp, "-",
         ]  # fmt: skip
         proc = _run_cli(cmd, stdin=prompt, cwd=tmp, env=_child_env(), timeout=timeout)
         text = out.read_text() if out.exists() else ""
+    failure = _codex_failure(proc.stdout)
+    if failure and _is_codex_refusal(failure):
+        raise RefusalError(f"{model} refused: {failure[:300]}")
     if proc.returncode != 0 or not text:
+        if failure:
+            raise ExtractionError(f"codex exited {proc.returncode}: {failure[:500]}")
         tail = "\n".join(
             line for line in proc.stderr.splitlines() if "rmcp::" not in line
         )[-500:]
@@ -390,21 +432,77 @@ def run_codex(
     return text
 
 
-def runner_for(source: str, cfg: typing.Any, model: str | None = None):
-    """A prompt -> text function for *source*, using its configured model."""
+def _codex_failure(events: str) -> str:
+    """The last ``turn.failed``/``error`` message in ``codex exec --json`` output.
+
+    Only those event types are read: agent messages and reasoning items carry
+    transcript-derived text that may itself mention a refusal.
+    """
+    message = ""
+    for line in (events or "").splitlines():
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(event, dict):
+            continue
+        if event.get("type") == "turn.failed":
+            error = event.get("error")
+            if isinstance(error, dict):
+                message = str(error.get("message") or message)
+        elif event.get("type") == "error":
+            message = str(event.get("message") or message)
+    return message
+
+
+def _is_codex_refusal(message: str) -> bool:
+    return any(marker in message for marker in _CODEX_REFUSAL_MARKERS)
+
+
+def _model_list(value: str) -> list[str]:
+    return [m.strip() for m in str(value or "").split(",") if m.strip()]
+
+
+def _with_refusal_fallback(runners: list[Runner]) -> Runner:
+    """Try *runners* in order, moving on only when one refuses the prompt."""
+
+    def run(prompt: str) -> str:
+        refusals = []
+        for runner in runners:
+            try:
+                return runner(prompt)
+            except RefusalError as exc:
+                refusals.append(str(exc))
+        raise RefusalError("; ".join(refusals))
+
+    return run
+
+
+def _runner(source: str, cfg: typing.Any, model: str) -> Runner:
     timeout = float(cfg.call_timeout)
     heap = int(cfg.node_max_old_space_mb)
     if source == "pi":
-        m = model or cfg.model_pi
-        return lambda prompt: run_pi(prompt, model=m, timeout=timeout, heap_mb=heap)
+        return functools.partial(run_pi, model=model, timeout=timeout, heap_mb=heap)
     if source == "claude":
-        m = model or cfg.model_claude
-        return lambda prompt: run_claude(prompt, model=m, timeout=timeout, heap_mb=heap)
-    if source == "codex":
-        m = model or cfg.model_codex
-        effort = cfg.codex_reasoning_effort
-        return lambda prompt: run_codex(prompt, model=m, effort=effort, timeout=timeout)
-    raise ExtractionError(f"no extraction runner for source {source!r}")
+        return functools.partial(run_claude, model=model, timeout=timeout, heap_mb=heap)
+    effort = cfg.codex_reasoning_effort
+    return functools.partial(run_codex, model=model, effort=effort, timeout=timeout)
+
+
+def runner_for(source: str, cfg: typing.Any, model: str | None = None):
+    """A prompt -> text function for *source*, using its configured model.
+
+    When ``refusal_fallback_models_<source>`` lists models, a chunk the primary
+    model refuses is retried with each of them in order, on the same host's CLI.
+    """
+    if source not in SOURCES:
+        raise ExtractionError(f"no extraction runner for source {source!r}")
+    primary = model or getattr(cfg, f"model_{source}")
+    fallbacks = _model_list(getattr(cfg, f"refusal_fallback_models_{source}", ""))
+    models = list(dict.fromkeys([primary, *fallbacks]))
+    if len(models) == 1:
+        return _runner(source, cfg, primary)
+    return _with_refusal_fallback([_runner(source, cfg, m) for m in models])
 
 
 # ---------------------------------------------------------------------------
@@ -560,13 +658,21 @@ def extract_chunks(
     project_path: str,
     jobs: int = 1,
     failure_strategies: bool | None = None,
+    parse_retries: int | None = None,
+    failed_output_dir: pathlib.Path | None = None,
 ) -> dict[str, typing.Any]:
     """Send *chunks* to the model and store the learnings. ``storer=None`` is a
     dry run. At most *jobs* chunks are in flight (and in memory) at once; the
     status is ``errors`` if any chunk or store failed. ``failure_strategies``
-    defaults to ``transcripts.failure_strategy_enabled``."""
+    defaults to ``transcripts.failure_strategy_enabled``.
+
+    A reply with no learnings JSON is asked for again up to *parse_retries*
+    times (default ``transcripts.parse_retries``). If it still fails, the last
+    reply is saved under *failed_output_dir* (when given) for diagnosis."""
     if failure_strategies is None:
         failure_strategies = bool(_cfg().failure_strategy_enabled)
+    if parse_retries is None:
+        parse_retries = int(_cfg().parse_retries)
     result: dict[str, typing.Any] = {
         "status": "extracted",
         "chunks": 0,
@@ -587,7 +693,15 @@ def extract_chunks(
             maxlen=maxlen,
             failure_strategies=failure_strategies,
         )
-        return parse_learnings(runner(prompt), maxlen)
+        attempts = max(0, parse_retries) + 1
+        for _ in range(attempts):
+            try:
+                return parse_learnings(runner(prompt), maxlen)
+            except UnparsableOutputError as exc:
+                failure = exc
+        saved = _save_failed_output(failed_output_dir, index, failure.output)
+        where = f" (reply saved to {saved})" if saved else ""
+        raise ExtractionError(f"{failure} after {attempts} attempts{where}")
 
     def settle(future: concurrent.futures.Future) -> None:
         try:
@@ -634,6 +748,24 @@ def extract_chunks(
     return result
 
 
+# A failed reply is kept for diagnosis, truncated to this many characters.
+_FAILED_OUTPUT_CHARS = 1_000_000
+
+
+def _save_failed_output(
+    directory: pathlib.Path | None, index: int, output: str
+) -> pathlib.Path | None:
+    if directory is None:
+        return None
+    path = directory / f"extract_failed_chunk{index}.txt"
+    try:
+        directory.mkdir(parents=True, exist_ok=True)
+        path.write_text(output[:_FAILED_OUTPUT_CHARS], encoding="utf-8")
+    except OSError:
+        return None
+    return path
+
+
 def extract(
     meta: dict[str, typing.Any],
     *,
@@ -662,6 +794,7 @@ def extract(
         maxlen=maxlen,
         project_path=str(meta.get("project_path", "")),
         jobs=jobs,
+        failed_output_dir=directory,
     )
     if (
         result["status"] == "extracted"
