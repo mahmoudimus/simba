@@ -93,6 +93,14 @@ class RefusalError(ExtractionError):
     """The model declined the chunk (a safeguard refusal), not a crash."""
 
 
+class UnparsableOutputError(ExtractionError):
+    """The model answered, but no learnings JSON could be found in the reply."""
+
+    def __init__(self, message: str, output: str) -> None:
+        super().__init__(message)
+        self.output = output
+
+
 # How each CLI reports a refusal. claude: the result envelope's
 # ``stop_reason: "refusal"`` (checked in run_claude). pi (pi-ai): the stop's
 # errorMessage, Anthropic default and OpenAI-compatible ``content_filter``.
@@ -276,7 +284,7 @@ def parse_learnings(text: str, maxlen: int) -> tuple[list[Learning], int]:
     if isinstance(items, dict):
         items = items.get("learnings")
     if not isinstance(items, list):
-        raise ExtractionError("model output has no learnings JSON")
+        raise UnparsableOutputError("model output has no learnings JSON", text)
     learnings: list[Learning] = []
     rejected = 0
     for item in items:
@@ -650,13 +658,21 @@ def extract_chunks(
     project_path: str,
     jobs: int = 1,
     failure_strategies: bool | None = None,
+    parse_retries: int | None = None,
+    failed_output_dir: pathlib.Path | None = None,
 ) -> dict[str, typing.Any]:
     """Send *chunks* to the model and store the learnings. ``storer=None`` is a
     dry run. At most *jobs* chunks are in flight (and in memory) at once; the
     status is ``errors`` if any chunk or store failed. ``failure_strategies``
-    defaults to ``transcripts.failure_strategy_enabled``."""
+    defaults to ``transcripts.failure_strategy_enabled``.
+
+    A reply with no learnings JSON is asked for again up to *parse_retries*
+    times (default ``transcripts.parse_retries``). If it still fails, the last
+    reply is saved under *failed_output_dir* (when given) for diagnosis."""
     if failure_strategies is None:
         failure_strategies = bool(_cfg().failure_strategy_enabled)
+    if parse_retries is None:
+        parse_retries = int(_cfg().parse_retries)
     result: dict[str, typing.Any] = {
         "status": "extracted",
         "chunks": 0,
@@ -677,7 +693,15 @@ def extract_chunks(
             maxlen=maxlen,
             failure_strategies=failure_strategies,
         )
-        return parse_learnings(runner(prompt), maxlen)
+        attempts = max(0, parse_retries) + 1
+        for _ in range(attempts):
+            try:
+                return parse_learnings(runner(prompt), maxlen)
+            except UnparsableOutputError as exc:
+                failure = exc
+        saved = _save_failed_output(failed_output_dir, index, failure.output)
+        where = f" (reply saved to {saved})" if saved else ""
+        raise ExtractionError(f"{failure} after {attempts} attempts{where}")
 
     def settle(future: concurrent.futures.Future) -> None:
         try:
@@ -724,6 +748,24 @@ def extract_chunks(
     return result
 
 
+# A failed reply is kept for diagnosis, truncated to this many characters.
+_FAILED_OUTPUT_CHARS = 1_000_000
+
+
+def _save_failed_output(
+    directory: pathlib.Path | None, index: int, output: str
+) -> pathlib.Path | None:
+    if directory is None:
+        return None
+    path = directory / f"extract_failed_chunk{index}.txt"
+    try:
+        directory.mkdir(parents=True, exist_ok=True)
+        path.write_text(output[:_FAILED_OUTPUT_CHARS], encoding="utf-8")
+    except OSError:
+        return None
+    return path
+
+
 def extract(
     meta: dict[str, typing.Any],
     *,
@@ -752,6 +794,7 @@ def extract(
         maxlen=maxlen,
         project_path=str(meta.get("project_path", "")),
         jobs=jobs,
+        failed_output_dir=directory,
     )
     if (
         result["status"] == "extracted"

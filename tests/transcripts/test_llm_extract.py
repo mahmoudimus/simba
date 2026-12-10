@@ -157,6 +157,80 @@ def test_extract_stores_and_marks_extracted(tmp_path: pathlib.Path) -> None:
     assert _status(meta) == _tr.EXTRACTED
 
 
+def test_unparsable_reply_is_retried_once(tmp_path: pathlib.Path) -> None:
+    meta = _export(tmp_path, "s1")
+    replies = iter(["I could not find anything.", _reply(GOOD)])
+    calls = []
+
+    def runner(prompt: str) -> str:
+        calls.append(prompt)
+        return next(replies)
+
+    result = le.extract(
+        meta, runner=runner, storer=lambda learning: "stored", maxlen=200
+    )
+    assert len(calls) == 2 and calls[0] == calls[1]
+    assert result["status"] == "extracted" and result["stored"] == 1
+    assert not list((tmp_path / "s1").glob("extract_failed_chunk*.txt"))
+
+
+def test_unparsable_reply_after_retries_is_saved_and_stays_pending(
+    tmp_path: pathlib.Path,
+) -> None:
+    meta = _export(tmp_path, "s1")
+    calls = []
+
+    def runner(prompt: str) -> str:
+        calls.append(prompt)
+        return f"no json, reply {len(calls)}"
+
+    result = le.extract(
+        meta, runner=runner, storer=lambda learning: "stored", maxlen=200
+    )
+    assert len(calls) == 2
+    assert result["status"] == "errors"
+    saved = tmp_path / "s1" / "extract_failed_chunk0.txt"
+    assert saved.read_text() == "no json, reply 2"
+    assert str(saved) in result["errors"][0]
+    assert "after 2 attempts" in result["errors"][0]
+    assert _status(meta) == _tr.PENDING
+
+
+def test_other_failures_are_not_parse_retried(tmp_path: pathlib.Path) -> None:
+    calls = []
+
+    def runner(prompt: str) -> str:
+        calls.append(prompt)
+        raise le.ExtractionError("timeout")
+
+    result = le.extract_chunks(
+        ["<user>hi</user>"],
+        runner=runner,
+        storer=None,
+        maxlen=200,
+        project_path="/p",
+        parse_retries=3,
+    )
+    assert len(calls) == 1 and result["errors"] == ["timeout"]
+
+
+def test_parse_retries_zero_asks_once() -> None:
+    calls = []
+    result = le.extract_chunks(
+        ["<user>hi</user>"],
+        runner=lambda p: calls.append(p) or "nope",
+        storer=None,
+        maxlen=200,
+        project_path="/p",
+        parse_retries=0,
+    )
+    assert len(calls) == 1 and "after 1 attempts" in result["errors"][0]
+
+
+def test_parse_retries_default_is_one() -> None:
+    assert le._cfg().parse_retries == 1
+
+
 def test_failed_chunk_keeps_transcript_pending(tmp_path: pathlib.Path) -> None:
     meta = _export(tmp_path, "s2")
 

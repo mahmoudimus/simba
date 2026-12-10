@@ -39,6 +39,12 @@ class TranscriptsConfig:
     # unsupported-item rate 0.030 -> 0.031; +1.35 items per chunk with the
     # same useful share (0.904 vs 0.898), so more memories, not better ones.
     failure_strategy_enabled: bool = False
+    # Times to ask the same model again when its reply has no learnings JSON
+    # (pi -p has no schema enforcement, so its reply is free text). Observed
+    # 2026-12-09: a pi/deepseek chunk failed this way in the backlog run, then
+    # parsed on each of two re-runs (29 and 9 valid learnings). A reply that
+    # still fails is saved as extract_failed_chunk<N>.txt in the export folder.
+    parse_retries: int = 1
     # Comma-separated models to retry a chunk with, in order, when the primary
     # model refuses it (a safeguard stop, e.g. a cyber classifier on
     # reverse-engineering work), one list per host: like model_<host>, a
