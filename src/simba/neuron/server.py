@@ -1,4 +1,4 @@
-"""FastMCP server — registers Neuron verification MCP tools and runs the server."""
+"""MCP server — registers Neuron verification MCP tools and runs the server."""
 
 from __future__ import annotations
 
@@ -6,12 +6,12 @@ import json
 import os
 from pathlib import Path
 
-from mcp.server.fastmcp import FastMCP
+from mcp.server.mcpserver import MCPServer
 
 import simba.kg.store
 import simba.neuron.verify
 
-mcp = FastMCP("Neuron")
+mcp = MCPServer("Neuron")
 
 
 # --- Knowledge-graph tools ---
@@ -223,13 +223,13 @@ def sessions_read(message_id: int, offset: int = 0) -> str:
 
 
 def run_server(root_dir: Path | None = None, *, rlm_only: bool = False) -> None:
-    """Configure and start the FastMCP server."""
+    """Configure and start the MCP server."""
     if root_dir is not None:
         resolved = root_dir.resolve()
         os.chdir(resolved)
 
     if rlm_only:
-        navigation = FastMCP("Simba RLM")
+        navigation = MCPServer("Simba RLM")
         for tool in (rlm_grep, rlm_peek, rlm_window, sessions_search, sessions_read):
             navigation.add_tool(tool)
         navigation.run()

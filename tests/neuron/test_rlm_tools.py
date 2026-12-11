@@ -45,7 +45,7 @@ def test_rlm_only_server_exposes_transcript_navigation(monkeypatch):
     def run(mcp):
         names.extend(tool.name for tool in asyncio.run(mcp.list_tools()))
 
-    monkeypatch.setattr(server.FastMCP, "run", run)
+    monkeypatch.setattr(server.MCPServer, "run", run)
     server.run_server(rlm_only=True)
     assert set(names) == {
         "rlm_grep",

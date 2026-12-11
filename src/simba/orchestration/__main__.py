@@ -208,18 +208,18 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command == "proxy":
-        import simba.orchestration.proxy
+        from simba.orchestration import proxy as orchestration_proxy
 
         root_dir = args.root_dir.resolve()
-        simba.orchestration.proxy.run_proxy(pid_file=args.pid_file, root_dir=root_dir)
+        orchestration_proxy.run_proxy(pid_file=args.pid_file, root_dir=root_dir)
         return 0
 
     # Default: run mode
     if not args.command or args.command == "run":
-        import simba.orchestration.server
+        from simba.orchestration import server as orchestration_server
 
         root_dir = getattr(args, "root_dir", None)
-        simba.orchestration.server.run_server(root_dir=root_dir)
+        orchestration_server.run_server(root_dir=root_dir)
         return 0
 
     parser.print_help()
