@@ -459,8 +459,26 @@ def _is_codex_refusal(message: str) -> bool:
     return any(marker in message for marker in _CODEX_REFUSAL_MARKERS)
 
 
-def _model_list(value: str) -> list[str]:
-    return [m.strip() for m in str(value or "").split(",") if m.strip()]
+def refusal_fallbacks(value: str) -> dict[str, list[str]]:
+    """Parse ``transcripts.refusal_fallback_models`` into models per harness.
+
+    Entries are ``harness:model``, split at the first colon (a model name may
+    itself contain one). An entry without a known harness is an error rather
+    than silently skipped, so a typo cannot quietly turn the fallback off.
+    """
+    fallbacks: dict[str, list[str]] = {source: [] for source in SOURCES}
+    for entry in str(value or "").split(","):
+        entry = entry.strip()
+        if not entry:
+            continue
+        harness, sep, model = (part.strip() for part in entry.partition(":"))
+        if not sep or harness not in fallbacks or not model:
+            raise ExtractionError(
+                f"transcripts.refusal_fallback_models: {entry!r} is not"
+                f" harness:model with harness one of {', '.join(SOURCES)}"
+            )
+        fallbacks[harness].append(model)
+    return fallbacks
 
 
 def _with_refusal_fallback(runners: list[Runner]) -> Runner:
@@ -492,13 +510,13 @@ def _runner(source: str, cfg: typing.Any, model: str) -> Runner:
 def runner_for(source: str, cfg: typing.Any, model: str | None = None):
     """A prompt -> text function for *source*, using its configured model.
 
-    When ``refusal_fallback_models_<source>`` lists models, a chunk the primary
-    model refuses is retried with each of them in order, on the same host's CLI.
+    A chunk the primary model refuses is retried with each ``source:model``
+    entry of ``refusal_fallback_models`` in order, on the same host's CLI.
     """
     if source not in SOURCES:
         raise ExtractionError(f"no extraction runner for source {source!r}")
     primary = model or getattr(cfg, f"model_{source}")
-    fallbacks = _model_list(getattr(cfg, f"refusal_fallback_models_{source}", ""))
+    fallbacks = refusal_fallbacks(cfg.refusal_fallback_models)[source]
     models = list(dict.fromkeys([primary, *fallbacks]))
     if len(models) == 1:
         return _runner(source, cfg, primary)

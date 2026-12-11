@@ -5547,6 +5547,11 @@ def _cmd_transcript_extract(args: list[str]) -> int:
 
     cfg = _llm._cfg()
     daemon = simba.hooks._memory_client.daemon_url()
+    try:
+        _llm.refusal_fallbacks(cfg.refusal_fallback_models)
+    except _llm.ExtractionError as exc:
+        print(f"simba transcript extract: {exc}", file=sys.stderr)
+        return 2
 
     def run_one(meta: dict, *, model: str | None, jobs: int, dry_run: bool) -> dict:
         session_id = str(meta.get("session_id", ""))
