@@ -443,9 +443,8 @@ def test_claude_runner_other_failures_are_not_refusals(monkeypatch) -> None:
 
 
 def _fallback_cfg(source: str, models: str):
-    return dataclasses.replace(
-        le._cfg(), **{f"refusal_fallback_models_{source}": models}
-    )
+    entries = ",".join(f"{source}:{m.strip()}" for m in models.split(","))
+    return dataclasses.replace(le._cfg(), refusal_fallback_models=entries)
 
 
 _RUNNER_NAME = {"pi": "run_pi", "claude": "run_claude", "codex": "run_codex"}
@@ -509,14 +508,15 @@ def test_fallback_off_by_default(monkeypatch, source) -> None:
         raise le.RefusalError("refused")
 
     monkeypatch.setattr(le, _RUNNER_NAME[source], fake)
-    assert getattr(le._cfg(), f"refusal_fallback_models_{source}") == ""
+    assert le._cfg().refusal_fallback_models == ""
     with pytest.raises(le.RefusalError):
         le.runner_for(source, le._cfg())("PROMPT")
     assert tried == [_FALLBACKS[source][0]]
 
 
-def test_fallback_lists_are_per_host(monkeypatch) -> None:
-    # A fallback configured for one host never reaches another host's CLI.
+def test_fallbacks_only_use_the_transcripts_own_harness(monkeypatch) -> None:
+    # One list for every harness; a transcript only uses its own entries, so a
+    # fallback never reaches another harness's CLI or provider.
     tried = []
 
     def fake(prompt, *, model, **_kw):
@@ -524,9 +524,44 @@ def test_fallback_lists_are_per_host(monkeypatch) -> None:
         raise le.RefusalError("refused")
 
     monkeypatch.setattr(le, "run_pi", fake)
+    cfg = dataclasses.replace(
+        le._cfg(),
+        refusal_fallback_models=(
+            "claude:claude-opus-4-6, pi:deepseek/deepseek-pro, codex:gpt-6.2-sol"
+        ),
+    )
     with pytest.raises(le.RefusalError):
-        le.runner_for("pi", _fallback_cfg("claude", "claude-opus-4-6"))("PROMPT")
-    assert tried == ["deepseek/deepseek-flash"]
+        le.runner_for("pi", cfg)("PROMPT")
+    assert tried == ["deepseek/deepseek-flash", "deepseek/deepseek-pro"]
+
+
+def test_refusal_fallbacks_parse_per_harness_in_order() -> None:
+    parsed = le.refusal_fallbacks(
+        " claude:claude-opus-4-7 ,pi:openrouter/qwen:free,, claude:claude-opus-4-6"
+    )
+    assert parsed == {
+        "pi": ["openrouter/qwen:free"],  # split at the first colon only
+        "claude": ["claude-opus-4-7", "claude-opus-4-6"],
+        "codex": [],
+    }
+    assert le.refusal_fallbacks("") == {"pi": [], "claude": [], "codex": []}
+
+
+@pytest.mark.parametrize(
+    "value", ["claude-opus-4-6", "cluade:claude-opus-4-6", "codex:", ":gpt-6"]
+)
+def test_refusal_fallbacks_reject_entries_without_a_known_harness(value) -> None:
+    with pytest.raises(le.ExtractionError, match="harness:model"):
+        le.refusal_fallbacks(value)
+
+
+def test_extract_command_rejects_bad_fallback_config(monkeypatch, capsys) -> None:
+    import simba.__main__ as cli
+
+    bad = dataclasses.replace(le._cfg(), refusal_fallback_models="opus-4-6")
+    monkeypatch.setattr(le, "_cfg", lambda: bad)
+    assert cli._cmd_transcript_extract(["--all", "--dry-run"]) == 2
+    assert "harness:model" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize(

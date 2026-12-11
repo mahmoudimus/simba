@@ -45,13 +45,13 @@ class TranscriptsConfig:
     # parsed on each of two re-runs (29 and 9 valid learnings). A reply that
     # still fails is saved as extract_failed_chunk<N>.txt in the export folder.
     parse_retries: int = 1
-    # Comma-separated models to retry a chunk with, in order, when the primary
-    # model refuses it (a safeguard stop, e.g. a cyber classifier on
-    # reverse-engineering work), one list per host: like model_<host>, a
-    # fallback runs on the same host's CLI and provider. Other failures are
-    # not retried. Default empty (off): unmeasured. Observed 2026-12-09 on one
-    # nnloader export: Haiku refused chunks 2 and 5, claude-opus-4-7 extracted
-    # 2 and refused 5, claude-opus-4-6 extracted 5.
-    refusal_fallback_models_pi: str = ""
-    refusal_fallback_models_claude: str = ""
-    refusal_fallback_models_codex: str = ""
+    # Models to retry a chunk with, in order, when the primary model refuses
+    # it (a safeguard stop, e.g. a cyber classifier on reverse-engineering
+    # work). Comma-separated ``harness:model`` entries, e.g.
+    # "claude:claude-opus-4-7,claude:claude-opus-4-6,codex:gpt-6.2-sol". A
+    # transcript only uses the entries for its own harness, so a fallback runs
+    # on that harness's CLI and provider. Other failures are not retried.
+    # Default empty (off): unmeasured. Observed 2026-12-09 on one nnloader
+    # export: Haiku refused chunks 2 and 5, claude-opus-4-7 extracted 2 and
+    # refused 5, claude-opus-4-6 extracted 5.
+    refusal_fallback_models: str = ""
