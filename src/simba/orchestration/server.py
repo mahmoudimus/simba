@@ -1,11 +1,11 @@
-"""FastMCP server — registers orchestration MCP tools and runs the server."""
+"""MCP server — registers orchestration MCP tools and runs the server."""
 
 from __future__ import annotations
 
 import os
 from typing import TYPE_CHECKING
 
-from mcp.server.fastmcp import FastMCP
+from mcp.server.mcpserver import MCPServer
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -13,7 +13,7 @@ if TYPE_CHECKING:
 import simba.orchestration.agents
 import simba.orchestration.proxy
 
-mcp = FastMCP("Orchestration")
+mcp = MCPServer("Orchestration")
 
 
 # --- Agent tools ---
@@ -65,7 +65,7 @@ def reload_server() -> str:
 
 
 def run_server(root_dir: Path | None = None) -> None:
-    """Configure and start the FastMCP server."""
+    """Configure and start the MCP server."""
     if root_dir is not None:
         resolved = root_dir.resolve()
         os.chdir(resolved)
