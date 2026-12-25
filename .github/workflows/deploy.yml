@@ -24,16 +24,17 @@ concurrency:
     group: pypi-${{ github.ref }}
     cancel-in-progress: false
 
+permissions:
+    contents: read
+
 jobs:
-    publish:
+    build:
         if: >
             vars.PUBLISH_TO_PYPI == 'true' &&
             github.repository_owner == 'mahmoudimus'
         runs-on: ubuntu-latest
-        permissions:
-            id-token: write # mandatory for PyPI Trusted Publishing
         steps:
-            - uses: actions/checkout@v4
+            - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
               with:
                   persist-credentials: false
 
@@ -45,7 +46,24 @@ jobs:
             - name: Build sdist + wheel
               run: uv build
 
+            - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+              with:
+                  name: pypi-distributions
+                  path: dist/
+                  if-no-files-found: error
+
+    publish:
+        needs: build
+        runs-on: ubuntu-latest
+        permissions:
+            id-token: write # mandatory for PyPI Trusted Publishing
+        steps:
+            - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
+              with:
+                  name: pypi-distributions
+                  path: dist/
+
             - name: Publish to PyPI (Trusted Publishing)
-              uses: pypa/gh-action-pypi-publish@release/v1
+              uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # release/v1
               with:
                   skip-existing: true

@@ -15,39 +15,47 @@ on:
                 required: true
 
 permissions:
-    contents: write
+    contents: read
 
 concurrency:
     group: release-${{ github.ref }}
     cancel-in-progress: false
 
 jobs:
-    release:
+    build:
         runs-on: ubuntu-latest
+        outputs:
+            tag: ${{ steps.version.outputs.tag }}
+            version: ${{ steps.version.outputs.version }}
+            publish: ${{ steps.guard.outputs.exists == 'false' }}
         steps:
-            - uses: actions/checkout@v4
+            - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
               with:
                   fetch-depth: 0
                   persist-credentials: false
 
             - name: Resolve tag + version
-              id: ver
+              id: version
+              env:
+                  REQUESTED_TAG: ${{ inputs.tag }}
               run: |
-                  if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-                      TAG="${{ github.event.inputs.tag }}"
+                  if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
+                      TAG="$REQUESTED_TAG"
                   else
                       TAG="${GITHUB_REF#refs/tags/}"
                   fi
+                  git check-ref-format "refs/tags/$TAG"
                   echo "tag=$TAG" >> "$GITHUB_OUTPUT"
                   echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
 
             - name: Skip if the release already exists
               id: guard
               env:
+                  TAG: ${{ steps.version.outputs.tag }}
                   GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
               run: |
-                  if gh release view "${{ steps.ver.outputs.tag }}" \
-                      --repo "${{ github.repository }}" >/dev/null 2>&1; then
+                  if gh release view "$TAG" \
+                      --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
                       echo "exists=true" >> "$GITHUB_OUTPUT"
                   else
                       echo "exists=false" >> "$GITHUB_OUTPUT"
@@ -65,9 +73,11 @@ jobs:
 
             - name: Extract CHANGELOG section for this version
               if: steps.guard.outputs.exists == 'false'
+              env:
+                  VERSION: ${{ steps.version.outputs.version }}
               run: |
                   # Print lines between "## [<version>]" and the next "## [" header.
-                  awk -v v="${{ steps.ver.outputs.version }}" '
+                  awk -v v="$VERSION" '
                       /^## \[/ { if (found) exit;
                                  if (index($0, "[" v "]")) { found=1; next } }
                       found { print }
@@ -75,19 +85,39 @@ jobs:
                   if [ ! -s notes.md ]; then
                       echo "See [CHANGELOG.md](CHANGELOG.md)." > notes.md
                   fi
-                  echo "----- release notes -----"; cat notes.md
+
+            - name: Upload release assets
+              if: steps.guard.outputs.exists == 'false'
+              uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+              with:
+                  name: release-assets
+                  path: |
+                      dist/*.whl
+                      dist/*.tar.gz
+                      notes.md
+                  if-no-files-found: error
+
+    release:
+        needs: build
+        if: needs.build.outputs.publish == 'true'
+        runs-on: ubuntu-latest
+        permissions:
+            contents: write
+        steps:
+            - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
+              with:
+                  name: release-assets
 
             - name: Create GitHub Release
-              if: steps.guard.outputs.exists == 'false'
-              uses: softprops/action-gh-release@v2
+              uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
               with:
-                  tag_name: ${{ steps.ver.outputs.tag }}
-                  name: ${{ steps.ver.outputs.tag }}
+                  tag_name: ${{ needs.build.outputs.tag }}
+                  name: ${{ needs.build.outputs.tag }}
                   body_path: notes.md
                   files: |
                       dist/*.whl
                       dist/*.tar.gz
                   draft: false
-                  prerelease: ${{ contains(steps.ver.outputs.version, '-') }}
+                  prerelease: ${{ contains(needs.build.outputs.version, '-') }}
               env:
                   GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
